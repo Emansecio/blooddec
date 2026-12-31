@@ -1,0 +1,56 @@
+# MIPS32 SLEIGH specification for blooddec (decoder + P-code -> micro-IR)
+define endian = big;
+
+define token instr(32)
+    op    = (26, 31)
+    rs    = (21, 25)
+    rt    = (16, 20)
+    rd    = (11, 15)
+    shamt = (6, 10)
+    funct = (0, 5)
+    imm16 = (0, 15) signed
+    uimm  = (0, 15)
+    jidx  = (0, 25)
+;
+
+:nop                  is op=0 & rs=0 & rt=0 & rd=0 & shamt=0 & funct=0 { }
+:sll   rd, rt, shamt  is op=0 & rs=0 & funct=0x00 { rd = rt << shamt; }
+:srl   rd, rt, shamt  is op=0 & rs=0 & funct=0x02 { rd = rt >> shamt; }
+:sra   rd, rt, shamt  is op=0 & rs=0 & funct=0x03 { rd = rt s>> shamt; }
+:jr    rs             is op=0 & rt=0 & rd=0 & shamt=0 & funct=0x08 { goto rs; }
+:jalr  rd, rs         is op=0 & rt=0 & shamt=0 & funct=0x09 { call rs; }
+:add   rd, rs, rt     is op=0 & shamt=0 & funct=0x20 { rd = rs + rt; }
+:addu  rd, rs, rt     is op=0 & shamt=0 & funct=0x21 { rd = rs + rt; }
+:sub   rd, rs, rt     is op=0 & shamt=0 & funct=0x22 { rd = rs - rt; }
+:subu  rd, rs, rt     is op=0 & shamt=0 & funct=0x23 { rd = rs - rt; }
+:and   rd, rs, rt     is op=0 & shamt=0 & funct=0x24 { rd = rs & rt; }
+:or    rd, rs, rt     is op=0 & shamt=0 & funct=0x25 { rd = rs | rt; }
+:xor   rd, rs, rt     is op=0 & shamt=0 & funct=0x26 { rd = rs ^ rt; }
+:nor   rd, rs, rt     is op=0 & shamt=0 & funct=0x27 { rd = ~(rs | rt); }
+:slt   rd, rs, rt     is op=0 & shamt=0 & funct=0x2a { rd = rs < rt; }
+:sltu  rd, rs, rt     is op=0 & shamt=0 & funct=0x2b { rd = rs < rt; }
+:mul   rd, rs, rt     is op=0x1c & shamt=0 & funct=0x02 { rd = rs * rt; }
+:bltz  rs, imm16      is op=0x01 & rt=0x00 { if (rs < 0) goto imm16; }
+:bgez  rs, imm16      is op=0x01 & rt=0x01 { if (rs >= 0) goto imm16; }
+:j     jidx           is op=0x02 { goto jidx; }
+:jal   jidx           is op=0x03 { call jidx; }
+:beq   rs, rt, imm16  is op=0x04 { if (rs == rt) goto imm16; }
+:bne   rs, rt, imm16  is op=0x05 { if (rs != rt) goto imm16; }
+:blez  rs, imm16      is op=0x06 & rt=0 { if (rs <= 0) goto imm16; }
+:bgtz  rs, imm16      is op=0x07 & rt=0 { if (rs > 0) goto imm16; }
+:addi  rt, rs, imm16  is op=0x08 { rt = rs + imm16; }
+:addiu rt, rs, imm16  is op=0x09 { rt = rs + imm16; }
+:slti  rt, rs, imm16  is op=0x0a { rt = rs < imm16; }
+:sltiu rt, rs, imm16  is op=0x0b { rt = rs < imm16; }
+:andi  rt, rs, uimm   is op=0x0c { rt = rs & uimm; }
+:ori   rt, rs, uimm   is op=0x0d { rt = rs | uimm; }
+:xori  rt, rs, uimm   is op=0x0e { rt = rs ^ uimm; }
+:lui   rt, uimm       is op=0x0f & rs=0 { rt = uimm << 16; }
+:lb    rt, imm16(rs)  is op=0x20 { rt = *[ram]:1 (rs + imm16); }
+:lh    rt, imm16(rs)  is op=0x21 { rt = *[ram]:2 (rs + imm16); }
+:lw    rt, imm16(rs)  is op=0x23 { rt = *[ram]:4 (rs + imm16); }
+:lbu   rt, imm16(rs)  is op=0x24 { rt = *[ram]:1 (rs + imm16); }
+:lhu   rt, imm16(rs)  is op=0x25 { rt = *[ram]:2 (rs + imm16); }
+:sb    rt, imm16(rs)  is op=0x28 { *[ram]:1 (rs + imm16) = rt; }
+:sh    rt, imm16(rs)  is op=0x29 { *[ram]:2 (rs + imm16) = rt; }
+:sw    rt, imm16(rs)  is op=0x2b { *[ram]:4 (rs + imm16) = rt; }

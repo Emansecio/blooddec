@@ -1,0 +1,538 @@
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#include <zlib.h>
+
+typedef struct bd_http_meta {
+    uint32_t method;      // 0=bad, 1=POST, 2=GET, 3=DELETE, 4=other
+    uint32_t flags;       // bit0=loopback_ok, bit1=path_is_mcp, bit2=keep_alive, bit3=eof
+    uint32_t enc_pref;    // 0=none, 1=gzip, 2=deflate
+    uint32_t sid_len;
+    uint32_t body_len;
+    uint32_t pad;
+} bd_http_meta;
+
+static int is_loopback_origin_slice(const char *s, size_t n) {
+    if (n == 0u) return 1;
+    if (n >= 16u && strncasecmp(s, "http://127.0.0.1", 16u) == 0) return 1;
+    if (n >= 16u && strncasecmp(s, "http://localhost", 16u) == 0) return 1;
+    if (n >= 12u && strncasecmp(s, "http://[::1]", 12u) == 0) return 1;
+    if (n >= 17u && strncasecmp(s, "https://127.0.0.1", 17u) == 0) return 1;
+    if (n >= 17u && strncasecmp(s, "https://localhost", 17u) == 0) return 1;
+    if (n >= 13u && strncasecmp(s, "https://[::1]", 13u) == 0) return 1;
+    return 0;
+}
+
+static size_t parse_u64_dec(const char *s, size_t n) {
+    size_t v = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < '0' || c > '9') break;
+        v = v * 10u + (size_t)(c - '0');
+    }
+    return v;
+}
+
+static int hdr_contains_ci(const char *val, size_t vlen, const char *tok, size_t tlen) {
+    if (tlen == 0u || vlen < tlen) return 0;
+    for (size_t i = 0u; i + tlen <= vlen; i++) {
+        if (strncasecmp(val + i, tok, tlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static const char *find_hdr_end(const char *buf, size_t len) {
+    if (len < 4u) return NULL;
+    return (const char *)memmem(buf, len, "\r\n\r\n", 4u);
+}
+
+static void tune_client_fd(int fd) {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef TCP_QUICKACK
+    setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
+    struct timeval tv;
+    tv.tv_sec = 30;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
+int32_t bd_api_http_listen(uint32_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 128) != 0) {
+        close(fd);
+        return -1;
+    }
+    return (int32_t)fd;
+}
+
+int32_t bd_api_http_accept(int32_t listen_fd) {
+    if (listen_fd < 0) return -1;
+    for (;;) {
+        int cfd = accept(listen_fd, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        tune_client_fd(cfd);
+        return (int32_t)cfd;
+    }
+}
+
+void bd_api_http_close(int32_t fd) {
+    if (fd >= 0) close(fd);
+}
+
+// Per-connection read state isn't needed for strict req/resp HTTP/1.1 keep-alive
+// (single in-flight request per connection). Reads headers + exact Content-Length
+// directly into out_buf (body starts at offset 0 of out_buf).
+int32_t bd_api_http_read_req(
+    int32_t fd,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint8_t *out_sid,
+    size_t out_sid_cap,
+    bd_http_meta *meta
+) {
+    if (meta) memset(meta, 0, sizeof(*meta));
+    if (fd < 0 || !out_buf || out_cap < 1024u || !meta) return -1;
+
+    char hdr_stack[16384];
+    char *rbuf = hdr_stack;
+    size_t rcap = sizeof(hdr_stack);
+
+    size_t got = 0u;
+    const char *hend = NULL;
+    while (got < rcap) {
+        ssize_t n = recv(fd, rbuf + got, rcap - got, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            meta->flags |= 8u; // eof/timeout
+            return 1;
+        }
+        got += (size_t)n;
+        hend = find_hdr_end(rbuf, got);
+        if (hend) break;
+    }
+    if (!hend) return -1;
+
+    size_t hdr_bytes = (size_t)(hend - rbuf) + 4u;
+    size_t line_end = 0u;
+    while (line_end + 1u < hdr_bytes && !(rbuf[line_end] == '\r' && rbuf[line_end + 1u] == '\n')) {
+        line_end++;
+    }
+    if (line_end == 0u) return -1;
+
+    // Request line: METHOD PATH HTTP/1.x
+    size_t sp1 = 0u;
+    while (sp1 < line_end && rbuf[sp1] != ' ') sp1++;
+    size_t sp2 = sp1 + 1u;
+    while (sp2 < line_end && rbuf[sp2] != ' ') sp2++;
+    if (sp1 == 0u || sp2 <= sp1 + 1u) return -1;
+
+    if (sp1 == 4u && memcmp(rbuf, "POST", 4u) == 0) meta->method = 1u;
+    else if (sp1 == 3u && memcmp(rbuf, "GET", 3u) == 0) meta->method = 2u;
+    else if (sp1 == 6u && memcmp(rbuf, "DELETE", 6u) == 0) meta->method = 3u;
+    else meta->method = 4u;
+
+    const char *path = rbuf + sp1 + 1u;
+    size_t plen = sp2 - (sp1 + 1u);
+    const char *q = (const char *)memchr(path, '?', plen);
+    if (q) plen = (size_t)(q - path);
+    if (plen == 4u && memcmp(path, "/mcp", 4u) == 0) meta->flags |= 2u;
+
+    int is_http10 = 0;
+    if (sp2 + 1u < line_end) {
+        const char *ver = rbuf + sp2 + 1u;
+        size_t vlen = line_end - (sp2 + 1u);
+        if (vlen >= 8u && memcmp(ver, "HTTP/1.0", 8u) == 0) is_http10 = 1;
+    }
+
+    int keep_alive = is_http10 ? 0 : 1;
+    int origin_ok = 1;
+    size_t clen = 0u;
+    int want_gzip = 0;
+    int want_deflate = 0;
+
+    // Scan headers in-place without allocations
+    size_t pos = line_end + 2u;
+    while (pos < hdr_bytes - 2u) {
+        size_t le = pos;
+        while (le + 1u < hdr_bytes && !(rbuf[le] == '\r' && rbuf[le + 1u] == '\n')) le++;
+        if (le == pos) break;
+        const char *colon = (const char *)memchr(rbuf + pos, ':', le - pos);
+        if (colon) {
+            size_t klen = (size_t)(colon - (rbuf + pos));
+            const char *val = colon + 1u;
+            size_t vlen = (rbuf + le) - val;
+            while (vlen > 0u && (*val == ' ' || *val == '\t')) { val++; vlen--; }
+            while (vlen > 0u && (val[vlen - 1u] == ' ' || val[vlen - 1u] == '\t')) vlen--;
+
+            if (klen == 14u && strncasecmp(rbuf + pos, "content-length", 14u) == 0) {
+                clen = parse_u64_dec(val, vlen);
+            } else if (klen == 6u && strncasecmp(rbuf + pos, "origin", 6u) == 0) {
+                origin_ok = is_loopback_origin_slice(val, vlen);
+            } else if (klen == 14u && strncasecmp(rbuf + pos, "mcp-session-id", 14u) == 0) {
+                size_t cp = (out_sid && out_sid_cap > 0u) ? (vlen < out_sid_cap ? vlen : out_sid_cap) : 0u;
+                if (cp > 0u) memcpy(out_sid, val, cp);
+                meta->sid_len = (uint32_t)cp;
+            } else if (klen == 15u && strncasecmp(rbuf + pos, "accept-encoding", 15u) == 0) {
+                if (hdr_contains_ci(val, vlen, "deflate", 7u)) want_deflate = 1;
+                if (hdr_contains_ci(val, vlen, "gzip", 4u)) want_gzip = 1;
+            } else if (klen == 10u && strncasecmp(rbuf + pos, "connection", 10u) == 0) {
+                if (hdr_contains_ci(val, vlen, "close", 5u)) keep_alive = 0;
+                else if (hdr_contains_ci(val, vlen, "keep-alive", 10u)) keep_alive = 1;
+            }
+        }
+        pos = le + 2u;
+    }
+
+    if (origin_ok) meta->flags |= 1u;
+    if (keep_alive) meta->flags |= 4u;
+    // Prefer deflate (smaller 6B framing vs 18B gzip) when client accepts it; else gzip.
+    if (want_deflate) meta->enc_pref = 2u;
+    else if (want_gzip) meta->enc_pref = 1u;
+
+    if (clen > out_cap) return -1;
+    size_t body_avail = got - hdr_bytes;
+    if (body_avail > clen) body_avail = clen;
+    if (body_avail > 0u) memcpy(out_buf, rbuf + hdr_bytes, body_avail);
+
+    while (body_avail < clen) {
+        ssize_t n = recv(fd, out_buf + body_avail, clen - body_avail, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            meta->flags |= 8u;
+            return 1;
+        }
+        body_avail += (size_t)n;
+    }
+    meta->body_len = (uint32_t)clen;
+    return 0;
+}
+
+static _Thread_local z_stream tl_gz_stream;
+static _Thread_local int tl_gz_inited = 0;
+static _Thread_local int tl_gz_level = -1;
+static _Thread_local z_stream tl_df_stream;
+static _Thread_local int tl_df_inited = 0;
+static _Thread_local int tl_df_level = -1;
+
+static size_t zlib_compress_buf(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap, int is_gzip, int level) {
+    z_stream *zs = is_gzip ? &tl_gz_stream : &tl_df_stream;
+    int *inited = is_gzip ? &tl_gz_inited : &tl_df_inited;
+    int *cur_lvl = is_gzip ? &tl_gz_level : &tl_df_level;
+    int wbits = is_gzip ? (15 + 16) : 15;
+    if (!*inited || *cur_lvl != level) {
+        if (*inited) deflateEnd(zs);
+        memset(zs, 0, sizeof(*zs));
+        if (deflateInit2(zs, level, Z_DEFLATED, wbits, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+            *inited = 0;
+            return 0u;
+        }
+        *inited = 1;
+        *cur_lvl = level;
+    } else {
+        deflateReset(zs);
+    }
+    zs->next_in = (Bytef *)src;
+    zs->avail_in = (uInt)src_len;
+    zs->next_out = (Bytef *)dst;
+    zs->avail_out = (uInt)dst_cap;
+    int rc = deflate(zs, Z_FINISH);
+    return (rc == Z_STREAM_END) ? (size_t)zs->total_out : 0u;
+}
+
+static const char *status_phrase(int32_t status) {
+    switch (status) {
+        case 200: return "OK";
+        case 202: return "Accepted";
+        case 204: return "No Content";
+        case 400: return "Bad Request";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        default:  return "Error";
+    }
+}
+
+static size_t append_lit(char *dst, size_t pos, const char *s, size_t n) {
+    memcpy(dst + pos, s, n);
+    return pos + n;
+}
+
+static size_t append_u32(char *dst, size_t pos, uint32_t v) {
+    char tmp[16];
+    size_t n = 0u;
+    if (v == 0u) {
+        dst[pos++] = '0';
+        return pos;
+    }
+    while (v > 0u) {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    while (n > 0u) dst[pos++] = tmp[--n];
+    return pos;
+}
+
+static int write_all_iov(int fd, struct iovec *iov, int iovcnt) {
+    while (iovcnt > 0) {
+        ssize_t w = writev(fd, iov, iovcnt);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        size_t rem = (size_t)w;
+        while (iovcnt > 0 && rem >= iov->iov_len) {
+            rem -= iov->iov_len;
+            iov++;
+            iovcnt--;
+        }
+        if (iovcnt > 0 && rem > 0u) {
+            iov->iov_base = (uint8_t *)iov->iov_base + rem;
+            iov->iov_len -= rem;
+        }
+    }
+    return 0;
+}
+
+int32_t bd_api_http_send_resp(
+    int32_t fd,
+    int32_t status,
+    const uint8_t *sid,
+    size_t sid_len,
+    const uint8_t *body,
+    size_t body_len,
+    uint32_t enc_pref,
+    uint32_t keep_alive,
+    uint32_t comp_level
+) {
+    if (fd < 0) return -1;
+
+    uint8_t stack_z[16384];
+    uint8_t *zbuf = NULL;
+    const uint8_t *send_body = body;
+    size_t send_len = body_len;
+    uint32_t used_enc = 0u; // 0=raw, 1=gzip, 2=deflate
+
+    // Only compress when payload is large enough to actually shrink wire bytes
+    // (Content-Encoding header adds 22B for gzip or 25B for deflate).
+    if (enc_pref != 0u && body && body_len >= 192u) {
+        size_t cap = compressBound((uLong)body_len) + 32u;
+        int heap = 0;
+        if (cap <= sizeof(stack_z)) {
+            zbuf = stack_z;
+        } else {
+            zbuf = (uint8_t *)malloc(cap);
+            heap = (zbuf != NULL);
+        }
+        if (zbuf) {
+            int is_gzip = (enc_pref == 1u);
+            int lvl = (comp_level >= 1u && comp_level <= 9u) ? (int)comp_level : 1;
+            size_t zlen = zlib_compress_buf(body, body_len, zbuf, cap, is_gzip, lvl);
+            size_t hdr_cost = is_gzip ? 24u : 27u;
+            if (zlen > 0u && zlen + hdr_cost < body_len) {
+                send_body = zbuf;
+                send_len = zlen;
+                used_enc = enc_pref;
+            } else if (heap) {
+                free(zbuf);
+                zbuf = NULL;
+            }
+        }
+    }
+
+    char hdr[512];
+    size_t hp = 0u;
+    hp = append_lit(hdr, hp, "HTTP/1.1 ", 9u);
+    hp = append_u32(hdr, hp, (uint32_t)status);
+    hdr[hp++] = ' ';
+    const char *ph = status_phrase(status);
+    hp = append_lit(hdr, hp, ph, strlen(ph));
+    hp = append_lit(hdr, hp, "\r\n", 2u);
+
+    if (!keep_alive) {
+        hp = append_lit(hdr, hp, "Connection: close\r\n", 19u);
+    }
+    if (sid && sid_len > 0u && sid_len <= 64u) {
+        hp = append_lit(hdr, hp, "Mcp-Session-Id: ", 16u);
+        hp = append_lit(hdr, hp, (const char *)sid, sid_len);
+        hp = append_lit(hdr, hp, "\r\n", 2u);
+    }
+    if (status != 204) {
+        if (send_len > 0u) {
+            hp = append_lit(hdr, hp, "Content-Type: application/json\r\n", 32u);
+        }
+        if (used_enc == 1u) {
+            hp = append_lit(hdr, hp, "Content-Encoding: gzip\r\n", 24u);
+        } else if (used_enc == 2u) {
+            hp = append_lit(hdr, hp, "Content-Encoding: deflate\r\n", 27u);
+        }
+        hp = append_lit(hdr, hp, "Content-Length: ", 16u);
+        hp = append_u32(hdr, hp, (uint32_t)send_len);
+        hp = append_lit(hdr, hp, "\r\n", 2u);
+    }
+    hp = append_lit(hdr, hp, "\r\n", 2u);
+
+    struct iovec iov[2];
+    int cnt = 1;
+    iov[0].iov_base = hdr;
+    iov[0].iov_len = hp;
+    if (send_body && send_len > 0u) {
+        iov[1].iov_base = (void *)send_body;
+        iov[1].iov_len = send_len;
+        cnt = 2;
+    }
+
+    int rc = write_all_iov(fd, iov, cnt);
+#ifdef TCP_QUICKACK
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
+    if (zbuf && zbuf != stack_z) free(zbuf);
+    return (rc == 0) ? 0 : -1;
+}
+
+// Fast JSON-RPC helper: detect {"method":"tools/list"|"resources/list"} and
+// extract the raw "id" token slice so static catalog replies can be cached
+// raw + pre-compressed (level 6) and served in ~20us without re-encoding.
+int32_t bd_api_http_classify_static_rpc(
+    const uint8_t *body,
+    size_t body_len,
+    uint8_t *out_id,
+    size_t out_id_cap,
+    uint64_t *out_id_len
+) {
+    if (out_id_len) *out_id_len = 0u;
+    if (!body || body_len < 16u || !out_id || out_id_cap < 4u || !out_id_len) return 0;
+
+    int kind = 0;
+    if (memmem(body, body_len, "\"tools/list\"", 12u)) kind = 1;
+    else if (memmem(body, body_len, "\"resources/list\"", 16u)) kind = 2;
+    else return 0;
+
+    // Require "method" key nearby so a tool argument string doesn't false-match
+    if (!memmem(body, body_len, "\"method\"", 8u)) return 0;
+    // Reject if batch array
+    size_t s = 0u;
+    while (s < body_len && (body[s] == ' ' || body[s] == '\t' || body[s] == '\r' || body[s] == '\n')) s++;
+    if (s >= body_len || body[s] != '{') return 0;
+
+    const uint8_t *idp = (const uint8_t *)memmem(body, body_len, "\"id\"", 4u);
+    if (!idp) return 0;
+    size_t p = (size_t)(idp - body) + 4u;
+    while (p < body_len && (body[p] == ' ' || body[p] == '\t' || body[p] == ':')) p++;
+    if (p >= body_len) return 0;
+
+    size_t st = p;
+    if (body[p] == '"') {
+        p++;
+        while (p < body_len) {
+            if (body[p] == '\\' && p + 1u < body_len) { p += 2u; continue; }
+            if (body[p] == '"') { p++; break; }
+            p++;
+        }
+    } else {
+        while (p < body_len && body[p] != ',' && body[p] != '}' && body[p] != ' ' && body[p] != '\r' && body[p] != '\t' && body[p] != '\n') {
+            p++;
+        }
+    }
+    size_t ilen = p - st;
+    if (ilen == 0u || ilen > out_id_cap) return 0;
+    memcpy(out_id, body + st, ilen);
+    *out_id_len = (uint64_t)ilen;
+    return kind;
+}
+
+// Inject a cached static result object (`{"tools":[...]}` etc.) into
+// `{"jsonrpc":"2.0","id":<id>,"result":<obj>}` and send compressed (level 6) or raw.
+int32_t bd_api_http_send_static_rpc(
+    int32_t fd,
+    const uint8_t *sid,
+    size_t sid_len,
+    const uint8_t *id_tok,
+    size_t id_len,
+    const uint8_t *result_obj,
+    size_t obj_len,
+    uint32_t enc_pref,
+    uint32_t keep_alive
+) {
+    if (fd < 0 || !id_tok || id_len == 0u || !result_obj || obj_len == 0u) return -1;
+    const char *pfx = "{\"jsonrpc\":\"2.0\",\"id\":";
+    const char *mid = ",\"result\":";
+    size_t pfx_len = 22u, mid_len = 10u;
+    size_t full_len = pfx_len + id_len + mid_len + obj_len + 1u;
+    uint8_t stack_full[16384];
+    uint8_t *full = (full_len <= sizeof(stack_full)) ? stack_full : (uint8_t *)malloc(full_len);
+    if (!full) return -1;
+    memcpy(full, pfx, pfx_len);
+    memcpy(full + pfx_len, id_tok, id_len);
+    memcpy(full + pfx_len + id_len, mid, mid_len);
+    memcpy(full + pfx_len + id_len + mid_len, result_obj, obj_len);
+    full[full_len - 1u] = '}';
+    int32_t rc = bd_api_http_send_resp(fd, 200, sid, sid_len, full, full_len, enc_pref, keep_alive, 6u);
+    if (full != stack_full) free(full);
+    return rc;
+}
+
+// Extract the balanced `{...}` JSON value of `"result":` from a mcp.Session reply.
+uint64_t bd_api_http_extract_result_obj(
+    const uint8_t *resp,
+    size_t resp_len,
+    uint8_t *out_buf,
+    size_t out_cap
+) {
+    if (!resp || resp_len == 0u || !out_buf || out_cap == 0u) return 0u;
+    const uint8_t *r = (const uint8_t *)memmem(resp, resp_len, "\"result\":", 9u);
+    if (!r) return 0u;
+    size_t p = (size_t)(r - resp) + 9u;
+    while (p < resp_len && (resp[p] == ' ' || resp[p] == '\t' || resp[p] == '\r' || resp[p] == '\n')) p++;
+    if (p >= resp_len || resp[p] != '{') return 0u;
+    size_t start = p;
+    int depth = 0, in_str = 0;
+    while (p < resp_len) {
+        uint8_t c = resp[p++];
+        if (in_str) {
+            if (c == '\\' && p < resp_len) p++;
+            else if (c == '"') in_str = 0;
+        } else {
+            if (c == '"') in_str = 1;
+            else if (c == '{') depth++;
+            else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    size_t n = p - start;
+                    if (n > out_cap) return 0u;
+                    memcpy(out_buf, resp + start, n);
+                    return (uint64_t)n;
+                }
+            }
+        }
+    }
+    return 0u;
+}

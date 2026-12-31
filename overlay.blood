@@ -1,0 +1,348 @@
+namespace blooddec
+
+@derive(std.Json, Eq, Show)
+pub struct OverlayEntry {
+    pub addr: u64
+    pub name: str = ""
+    pub comment: str = ""
+    pub signature: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StructField {
+    pub name: str
+    pub offset: u32 = 0u32
+    pub field_type: str = "uint64_t"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StructDef {
+    pub name: str
+    pub size: u32 = 0u32
+    pub fields: Vec<StructField> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PatchEntry {
+    pub addr: u64
+    pub hex: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HistoryEntry {
+    pub kind: str
+    pub addr: u64 = 0u64
+    pub prev: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OverlayFile {
+    pub version: u32 = 2u32
+    pub entries: Vec<OverlayEntry> = []
+    pub structs: Vec<StructDef> = []
+    pub patches: Vec<PatchEntry> = []
+    pub history: Vec<HistoryEntry> = []
+}
+
+pub struct OverlayStore {
+    pub entries: Vec<OverlayEntry>
+    pub structs: Vec<StructDef>
+    pub patches: Vec<PatchEntry>
+    pub history: Vec<HistoryEntry>
+}
+
+pub fn overlay_empty() -> OverlayStore {
+    OverlayStore { entries: [], structs: [], patches: [], history: [] }
+}
+
+pub fn overlay_load(path: str) -> OverlayStore needs { std.sys.Fs } {
+    if path.is_empty() {
+        return overlay_empty()
+    }
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists {
+        return overlay_empty()
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return overlay_empty() }
+    let parsed = try { std.json.decode<OverlayFile>(text)? } catch { _ => return overlay_empty() }
+    OverlayStore {
+        entries: move parsed.entries,
+        structs: move parsed.structs,
+        patches: move parsed.patches,
+        history: move parsed.history,
+    }
+}
+
+pub fn overlay_save(store: OverlayStore, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let payload = OverlayFile {
+        version: 2u32,
+        entries: store.entries.clone(),
+        structs: store.structs.clone(),
+        patches: store.patches.clone(),
+        history: store.history.clone(),
+    }
+    let text = std.json.encode<OverlayFile>(payload)
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+pub fn overlay_upsert(mut store: OverlayStore, addr: u64, name: str, comment: str, signature: str) {
+    let n = store.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if store.entries[i].addr == addr {
+            if !name.is_empty() {
+                store.history.push(HistoryEntry { kind: "name", addr: addr, prev: store.entries[i].name.clone() })
+                store.entries[i].name = name.clone()
+            }
+            if !comment.is_empty() {
+                store.history.push(HistoryEntry { kind: "comment", addr: addr, prev: store.entries[i].comment.clone() })
+                store.entries[i].comment = comment.clone()
+            }
+            if !signature.is_empty() {
+                store.history.push(HistoryEntry { kind: "sig", addr: addr, prev: store.entries[i].signature.clone() })
+                store.entries[i].signature = signature.clone()
+            }
+            return
+        }
+        i = i + 1u64
+    }
+    if !name.is_empty() { store.history.push(HistoryEntry { kind: "name", addr: addr, prev: "" }) }
+    if !comment.is_empty() { store.history.push(HistoryEntry { kind: "comment", addr: addr, prev: "" }) }
+    if !signature.is_empty() { store.history.push(HistoryEntry { kind: "sig", addr: addr, prev: "" }) }
+    store.entries.push(OverlayEntry {
+        addr: addr,
+        name: name.clone(),
+        comment: comment.clone(),
+        signature: signature.clone(),
+    })
+}
+
+pub fn overlay_define_struct(mut store: OverlayStore, name: str, size: u32, fields_spec: str) {
+    let fields: Vec<StructField> = []
+    if !fields_spec.is_empty() {
+        let parts = fields_spec.split(",")
+        let off: u32 = 0u32
+        let pi: u64 = 0u64
+        while pi < parts.len() {
+            let item = parts[pi].trim()
+            if !item.is_empty() {
+                let kv = item.split(":")
+                let fname = kv[0].trim()
+                let ftype = if kv.len() > 1u64 { kv[1].trim() } else { "uint64_t" }
+                let foff = if kv.len() > 2u64 {
+                    try { std.num.parse_u64(kv[2].trim())?.to_u32() } catch { _ => off }
+                } else { off }
+                let fsz: u32 = if ftype == "uint8_t" || ftype == "int8_t" || ftype == "char" { 1u32 }
+                    else if ftype == "uint16_t" || ftype == "int16_t" { 2u32 }
+                    else if ftype == "uint32_t" || ftype == "int32_t" || ftype == "int" || ftype == "float" { 4u32 }
+                    else { 8u32 }
+                fields.push(StructField { name: fname.clone(), offset: foff, field_type: ftype.clone() })
+                off = foff + fsz
+            }
+            pi = pi + 1u64
+        }
+    }
+    let final_size = size
+    if final_size == 0u32 && fields.len() > 0u64 {
+        let last = fields[fields.len() - 1u64]
+        let lsz: u32 = if last.field_type == "uint8_t" || last.field_type == "int8_t" || last.field_type == "char" { 1u32 }
+            else if last.field_type == "uint16_t" || last.field_type == "int16_t" { 2u32 }
+            else if last.field_type == "uint32_t" || last.field_type == "int32_t" || last.field_type == "int" { 4u32 }
+            else { 8u32 }
+        final_size = last.offset + lsz
+    }
+    let i: u64 = 0u64
+    while i < store.structs.len() {
+        if store.structs[i].name == name {
+            store.structs[i].size = final_size
+            store.structs[i].fields = move fields
+            store.history.push(HistoryEntry { kind: "struct", addr: 0u64, prev: name.clone() })
+            return
+        }
+        i = i + 1u64
+    }
+    store.structs.push(StructDef { name: name.clone(), size: final_size, fields: move fields })
+    store.history.push(HistoryEntry { kind: "struct", addr: 0u64, prev: name.clone() })
+}
+
+pub fn overlay_add_patch(mut store: OverlayStore, addr: u64, hex: str) {
+    let i: u64 = 0u64
+    while i < store.patches.len() {
+        if store.patches[i].addr == addr {
+            store.history.push(HistoryEntry { kind: "patch", addr: addr, prev: store.patches[i].hex.clone() })
+            store.patches[i].hex = hex.clone()
+            return
+        }
+        i = i + 1u64
+    }
+    store.patches.push(PatchEntry { addr: addr, hex: hex.clone() })
+    store.history.push(HistoryEntry { kind: "patch", addr: addr, prev: "" })
+}
+
+pub fn overlay_undo(mut store: OverlayStore) -> bool {
+    if store.history.is_empty() { return false }
+    let idx = store.history.len() - 1u64
+    let h = store.history[idx].clone()
+    let _ = try { store.history.pop()? } catch { _ => return false }
+    if h.kind == "name" || h.kind == "comment" || h.kind == "sig" {
+        let i: u64 = 0u64
+        while i < store.entries.len() {
+            if store.entries[i].addr == h.addr {
+                if h.kind == "name" { store.entries[i].name = h.prev.clone() }
+                else if h.kind == "comment" { store.entries[i].comment = h.prev.clone() }
+                else { store.entries[i].signature = h.prev.clone() }
+                return true
+            }
+            i = i + 1u64
+        }
+    } else if h.kind == "struct" && !store.structs.is_empty() {
+        try { let _ = store.structs.pop()? } catch { _ => {} }
+        return true
+    } else if h.kind == "patch" {
+        if h.prev.is_empty() && !store.patches.is_empty() {
+            try { let _ = store.patches.pop()? } catch { _ => {} }
+            return true
+        }
+        let pi: u64 = 0u64
+        while pi < store.patches.len() {
+            if store.patches[pi].addr == h.addr {
+                store.patches[pi].hex = h.prev.clone()
+                return true
+            }
+            pi = pi + 1u64
+        }
+    }
+    true
+}
+
+pub fn overlay_to_json(store: OverlayStore) -> str {
+    let payload = OverlayFile {
+        version: 2u32,
+        entries: store.entries.clone(),
+        structs: store.structs.clone(),
+        patches: store.patches.clone(),
+        history: store.history.clone(),
+    }
+    std.json.encode<OverlayFile>(payload)
+}
+
+pub fn overlay_pack(
+    store: OverlayStore,
+    mut str_blob: std.bytes.Bytes,
+) -> (Vec<BdSymDesc>, Vec<BdCommentDesc>, Vec<BdCommentDesc>) {
+    let renames: Vec<BdSymDesc> = []
+    let comments: Vec<BdCommentDesc> = []
+    let sigs: Vec<BdCommentDesc> = []
+    let n = store.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let e = store.entries.get_view(i)
+        match e {
+            .Some(entry) => {
+                if !entry.name.is_empty() {
+                    let off = str_blob.len().to_u32()
+                    let b: [u8] = entry.name
+                    str_blob.push_bytes(b)
+                    renames.push(BdSymDesc {
+                        vaddr: entry.addr,
+                        size: 0u64,
+                        name_off: off,
+                        name_len: b.len().to_u32(),
+                        kind: 0u8,
+                        flags: 1u8,
+                        pad: 0u16,
+                    })
+                }
+                if !entry.comment.is_empty() {
+                    let off = str_blob.len().to_u32()
+                    let b: [u8] = entry.comment
+                    str_blob.push_bytes(b)
+                    comments.push(BdCommentDesc {
+                        vaddr: entry.addr,
+                        text_off: off,
+                        text_len: b.len().to_u32(),
+                    })
+                }
+                if !entry.signature.is_empty() {
+                    let off = str_blob.len().to_u32()
+                    let b: [u8] = entry.signature
+                    str_blob.push_bytes(b)
+                    sigs.push(BdCommentDesc {
+                        vaddr: entry.addr,
+                        text_off: off,
+                        text_len: b.len().to_u32(),
+                    })
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    (move renames, move comments, move sigs)
+}
+
+pub fn overlay_pack_structs(
+    store: OverlayStore,
+    mut str_blob: std.bytes.Bytes,
+) -> (Vec<BdStructDesc>, Vec<BdStructFieldDesc>) {
+    let sdescs: Vec<BdStructDesc> = []
+    let fdescs: Vec<BdStructFieldDesc> = []
+    let i: u64 = 0u64
+    while i < store.structs.len() {
+        let st = store.structs[i]
+        let n_off = str_blob.len().to_u32()
+        let nb: [u8] = st.name
+        str_blob.push_bytes(nb)
+        let f_start = fdescs.len().to_u32()
+        let j: u64 = 0u64
+        while j < st.fields.len() {
+            let fld = st.fields[j]
+            let fn_off = str_blob.len().to_u32()
+            let fnb: [u8] = fld.name
+            str_blob.push_bytes(fnb)
+            let ft_off = str_blob.len().to_u32()
+            let ftb: [u8] = fld.field_type
+            str_blob.push_bytes(ftb)
+            let fsz: u32 = if fld.field_type == "uint8_t" || fld.field_type == "int8_t" || fld.field_type == "char" { 1u32 }
+                else if fld.field_type == "uint16_t" || fld.field_type == "int16_t" { 2u32 }
+                else if fld.field_type == "uint32_t" || fld.field_type == "int32_t" || fld.field_type == "int" || fld.field_type == "float" { 4u32 }
+                else { 8u32 }
+            fdescs.push(BdStructFieldDesc {
+                name_off: fn_off,
+                name_len: fnb.len().to_u32(),
+                type_off: ft_off,
+                type_len: ftb.len().to_u32(),
+                offset: fld.offset,
+                size: fsz,
+            })
+            j = j + 1u64
+        }
+        sdescs.push(BdStructDesc {
+            name_off: n_off,
+            name_len: nb.len().to_u32(),
+            size: st.size,
+            field_start: f_start,
+            field_count: st.fields.len().to_u32(),
+            pad: 0u32,
+        })
+        i = i + 1u64
+    }
+    (move sdescs, move fdescs)
+}
+
+test "overlay upsert, struct, patch, and undo" {
+    let s = overlay_empty()
+    overlay_upsert(mut s, 0x401000u64, "decode_header", "main parser", "")
+    overlay_upsert(mut s, 0x401000u64, "", "", "int decode_header(const uint8_t *buf)")
+    overlay_define_struct(mut s, "Packet", 0u32, "magic:uint32_t:0,len:uint32_t:4")
+    overlay_add_patch(mut s, 0x401010u64, "90 90")
+    assert s.entries.len() == 1u64
+    assert s.entries[0].name == "decode_header"
+    assert s.entries[0].comment == "main parser"
+    assert s.entries[0].signature == "int decode_header(const uint8_t *buf)"
+    assert s.structs.len() == 1u64
+    assert s.structs[0].size == 8u32
+    assert s.patches.len() == 1u64
+    assert overlay_undo(mut s)
+    assert s.patches.len() == 0u64
+}

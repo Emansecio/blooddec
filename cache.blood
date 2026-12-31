@@ -1,0 +1,95 @@
+namespace blooddec
+
+pub fn overlay_digest_hex(ov: OverlayStore) -> str {
+    let j = overlay_to_json(ov)
+    let jb: [u8] = j
+    hex_u64(std.hash.fnv1a(jb))
+}
+
+pub fn cache_record_binary(path: str, bin: LoadedBinary) needs { BdNative } {
+    if path.is_empty() { return }
+    let pb: [u8] = path
+    let h = BdNative.cache_open(pb)
+    if h == 0u64 { return }
+    let bh: [u8] = bin.blake3_hex
+    let bp: [u8] = bin.path
+    let bf: [u8] = bin.format
+    let ba: [u8] = bin.arch_name
+    let _ = BdNative.cache_record_binary(h, bh, bp, bf, ba, bin.funcs.len().to_i64())
+    BdNative.cache_close(h)
+}
+
+pub fn cache_get_artifact(path: str, bin_hash: str, addr: u64, mode: i32, ov_hash: str) -> Option<str> needs { BdNative } {
+    if path.is_empty() || bin_hash.is_empty() { return .None }
+    let pb: [u8] = path
+    let h = BdNative.cache_open(pb)
+    if h == 0u64 { return .None }
+    let bh: [u8] = bin_hash
+    let oh: [u8] = ov_hash
+    let buf = Vec.filled<u8>(65536u64, 0u8)
+    let out_len: u64 = 0u64
+    let rc = BdNative.cache_get(h, bh, addr.to_i64(), mode, oh, mut buf, mut out_len)
+    if rc == 2i32 && out_len > 0u64 {
+        buf = Vec.filled<u8>(out_len, 0u8)
+        rc = BdNative.cache_get(h, bh, addr.to_i64(), mode, oh, mut buf, mut out_len)
+    }
+    BdNative.cache_close(h)
+    if rc != 0i32 || out_len == 0u64 { return .None }
+    let bv: [u8] = buf
+    try { .Some(std.text.from_utf8_slice(bv[0u64..out_len])?.clone()) } catch { _ => .None }
+}
+
+pub fn cache_put_artifact(path: str, bin_hash: str, addr: u64, mode: i32, ov_hash: str, body: str) needs { BdNative } {
+    if path.is_empty() || bin_hash.is_empty() || body.is_empty() { return }
+    let pb: [u8] = path
+    let h = BdNative.cache_open(pb)
+    if h == 0u64 { return }
+    let bh: [u8] = bin_hash
+    let oh: [u8] = ov_hash
+    let bb: [u8] = body
+    let _ = BdNative.cache_put(h, bh, addr.to_i64(), mode, oh, bb)
+    BdNative.cache_close(h)
+}
+
+pub fn cache_stats_json(path: str, bin_hash: str) -> str needs { BdNative } {
+    if path.is_empty() { return "{\"enabled\":false,\"cached_entries\":0}\n" }
+    let pb: [u8] = path
+    let h = BdNative.cache_open(pb)
+    if h == 0u64 { return "{\"enabled\":false,\"error\":\"open_failed\"}\n" }
+    let bh: [u8] = bin_hash
+    let cnt = BdNative.cache_count(h, bh)
+    BdNative.cache_close(h)
+    "{\"enabled\":true,\"path\":${std.json.encode<str>(path)},\"blake3\":${std.json.encode<str>(bin_hash)},\"cached_entries\":${std.text.show(cnt)}}\n"
+}
+
+pub fn cache_warm_binary(path: str, ctx_h: u64, bin: LoadedBinary, ov: OverlayStore) -> u64 needs { BdNative } {
+    if path.is_empty() { return 0u64 }
+    let pb: [u8] = path
+    let h = BdNative.cache_open(pb)
+    if h == 0u64 { return 0u64 }
+    let ov_h = overlay_digest_hex(ov)
+    let bh: [u8] = bin.blake3_hex
+    let bp: [u8] = bin.path
+    let bf: [u8] = bin.format
+    let ba: [u8] = bin.arch_name
+    let oh: [u8] = ov_h
+    let stored: u64 = 0u64
+    let _ = BdNative.cache_tx(h, 0i32)
+    let _ = BdNative.cache_record_binary(h, bh, bp, bf, ba, bin.funcs.len().to_i64())
+    let i: u64 = 0u64
+    while i < bin.funcs.len() {
+        let f = bin.funcs[i]
+        let end = if f.size > 0u64 { f.addr + f.size } else { 0u64 }
+        let (rc, text, _st) = run_engine(ctx_h, bin, ov, f.addr, end, MODE_C)
+        if rc == 0i32 && !text.is_empty() {
+            let tb: [u8] = text
+            if BdNative.cache_put(h, bh, f.addr.to_i64(), MODE_C, oh, tb) == 0i32 {
+                stored = stored + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    let _ = BdNative.cache_tx(h, 1i32)
+    BdNative.cache_close(h)
+    stored
+}

@@ -1,0 +1,366 @@
+namespace blooddec
+
+pub const ARCH_X86_64: u32 = 1u32
+pub const ARCH_AARCH64: u32 = 2u32
+pub const ARCH_RV64: u32 = 3u32
+pub const ARCH_X86_32: u32 = 4u32
+pub const ARCH_MIPS32: u32 = 5u32
+pub const ARCH_ARM32: u32 = 6u32
+pub const ARCH_PPC32: u32 = 7u32
+
+pub const CC_SYSV_AMD64: u32 = 1u32
+pub const CC_WIN64: u32 = 2u32
+pub const CC_AAPCS64: u32 = 3u32
+pub const CC_RV64: u32 = 4u32
+pub const CC_CDECL32: u32 = 5u32
+pub const CC_MIPS32: u32 = 6u32
+pub const CC_AAPCS32: u32 = 7u32
+pub const CC_PPC32: u32 = 8u32
+
+pub const MODE_C: i32 = 0i32
+pub const MODE_C_JSON: i32 = 1i32
+pub const MODE_DISASM: i32 = 2i32
+pub const MODE_DISASM_JSON: i32 = 3i32
+pub const MODE_IR_OPT: i32 = 4i32
+pub const MODE_IR_RAW: i32 = 5i32
+pub const MODE_IR_JSON: i32 = 6i32
+pub const MODE_CFG_MERMAID: i32 = 7i32
+pub const MODE_CFG_JSON: i32 = 8i32
+
+@repr(C)
+@derive(Copy)
+pub struct BdSegDesc {
+    pub vaddr: u64
+    pub file_off: u64
+    pub size: u64
+    pub flags: u32
+    pub pad: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BdSymDesc {
+    pub vaddr: u64
+    pub size: u64
+    pub name_off: u32
+    pub name_len: u32
+    pub kind: u8
+    pub flags: u8
+    pub pad: u16
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BdCommentDesc {
+    pub vaddr: u64
+    pub text_off: u32
+    pub text_len: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BdEhFunc {
+    pub start: u64
+    pub end: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BdXref {
+    pub from_vaddr: u64
+    pub to_vaddr: u64
+    pub kind: u32
+    pub pad: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BdStructFieldDesc {
+    pub name_off: u32
+    pub name_len: u32
+    pub type_off: u32
+    pub type_len: u32
+    pub offset: u32
+    pub size: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BdStructDesc {
+    pub name_off: u32
+    pub name_len: u32
+    pub size: u32
+    pub field_start: u32
+    pub field_count: u32
+    pub pad: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BdStats {
+    pub entry_vaddr: u64
+    pub end_vaddr: u64
+    pub elapsed_ns: u64
+    pub n_insts: u32
+    pub n_bbs: u32
+    pub ops_raw: u32
+    pub ops_live: u32
+    pub n_params: u32
+    pub n_vars: u32
+    pub n_callees: u32
+    pub n_switches: u32
+    pub opt_iters: u32
+    pub code_bytes: u32
+    pub has_ret: u8
+    pub is_noreturn: u8
+    pub has_irreducible: u8
+    pub status: u8
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BdBatchStats {
+    pub funcs_ok: u64
+    pub funcs_err: u64
+    pub total_insts: u64
+    pub total_bbs: u64
+    pub total_ops_raw: u64
+    pub total_ops_live: u64
+    pub total_code_bytes: u64
+    pub total_out_bytes: u64
+    pub wall_ns: u64
+}
+
+pub shareable extern service BdNative {
+    fn ctx_new() -> u64 = "bd_api_ctx_new"
+    fn ctx_free(h: u64) = "bd_api_ctx_free"
+    fn ctx_reset(h: u64) = "bd_api_ctx_reset"
+    fn run_desc(
+        ctx_h: u64,
+        bin_data: [u8],
+        str_blob: [u8],
+        arch: u32,
+        cc: u32,
+        segs: [BdSegDesc],
+        syms: [BdSymDesc],
+        renames: [BdSymDesc],
+        comments: [BdCommentDesc],
+        sigs: [BdCommentDesc],
+        entry_vaddr: u64,
+        max_end_vaddr: u64,
+        mode: i32,
+        mut out_buf: [u8],
+        mut out_len: u64,
+        mut out_stats: BdStats,
+    ) -> i32 = "bd_api_run_desc"
+    fn run_desc_ex(
+        ctx_h: u64,
+        bin_data: [u8],
+        str_blob: [u8],
+        arch: u32,
+        cc: u32,
+        segs: [BdSegDesc],
+        syms: [BdSymDesc],
+        renames: [BdSymDesc],
+        comments: [BdCommentDesc],
+        sigs: [BdCommentDesc],
+        structs: [BdStructDesc],
+        fields: [BdStructFieldDesc],
+        entry_vaddr: u64,
+        max_end_vaddr: u64,
+        mode: i32,
+        mut out_buf: [u8],
+        mut out_len: u64,
+        mut out_stats: BdStats,
+    ) -> i32 = "bd_api_run_desc_ex"
+    fn discover_funcs(
+        arch: u32,
+        code: [u8],
+        base_vaddr: u64,
+        mut out_addrs: [u64],
+    ) -> u64 = "bd_api_discover_funcs"
+    fn scan_strings(
+        data: [u8],
+        base_vaddr: u64,
+        min_len: u32,
+        mut out_vaddrs: [u64],
+        mut out_lens: [u32],
+    ) -> u64 = "bd_api_scan_strings"
+    fn batch_desc(
+        bin_data: [u8],
+        str_blob: [u8],
+        arch: u32,
+        cc: u32,
+        threads: u32,
+        segs: [BdSegDesc],
+        syms: [BdSymDesc],
+        entries: [u64],
+        ends: [u64],
+        out_dir: [u8],
+        mut out_stats: BdBatchStats,
+    ) -> i32 = "bd_api_batch_desc"
+    fn parse_eh_frame(
+        eh_data: [u8],
+        eh_vaddr: u64,
+        mut out_funcs: [BdEhFunc],
+    ) -> u64 = "bd_api_parse_eh_frame"
+    fn demangle(
+        name: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "bd_api_demangle"
+    fn build_xrefs(
+        arch: u32,
+        code: [u8],
+        base_vaddr: u64,
+        mut out_xrefs: [BdXref],
+    ) -> u64 = "bd_api_build_xrefs"
+    fn build_callgraph_xrefs(
+        arch: u32,
+        code: [u8],
+        base_vaddr: u64,
+        mut out_xrefs: [BdXref],
+    ) -> u64 = "bd_api_build_callgraph_xrefs"
+    fn search_bytes(
+        haystack: [u8],
+        base_vaddr: u64,
+        pattern: [u8],
+        mask: [u8],
+        mut out_vaddrs: [u64],
+    ) -> u64 = "bd_api_search_bytes"
+    fn dwarf_line_lookup(
+        dl_data: [u8],
+        line_str_data: [u8],
+        target_vaddr: u64,
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "bd_api_dwarf_line_lookup"
+    fn parse_dwarf_types(
+        info_data: [u8],
+        abbrev_data: [u8],
+        str_data: [u8],
+        line_str_data: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "bd_api_parse_dwarf_types"
+    fn parse_pdb(
+        pdb_data: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "bd_api_parse_pdb"
+    fn cache_open(path: [u8]) -> u64 = "bd_api_cache_open"
+    fn cache_close(h: u64) = "bd_api_cache_close"
+    fn cache_tx(h: u64, op: i32) -> i32 = "bd_api_cache_tx"
+    fn cache_record_binary(
+        h: u64,
+        bin_hash: [u8],
+        path: [u8],
+        fmt: [u8],
+        arch: [u8],
+        funcs: i64,
+    ) -> i32 = "bd_api_cache_record_binary"
+    fn cache_get(
+        h: u64,
+        bin_hash: [u8],
+        addr: i64,
+        mode: i32,
+        ov_hash: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "bd_api_cache_get"
+    fn cache_put(
+        h: u64,
+        bin_hash: [u8],
+        addr: i64,
+        mode: i32,
+        ov_hash: [u8],
+        body: [u8],
+    ) -> i32 = "bd_api_cache_put"
+    fn cache_count(h: u64, bin_hash: [u8]) -> i64 = "bd_api_cache_count"
+    fn http_listen(port: u32) -> i32 = "bd_api_http_listen"
+    fn http_accept(listen_fd: i32) -> i32 = "bd_api_http_accept"
+    fn http_close(fd: i32) = "bd_api_http_close"
+    fn http_read_req(
+        fd: i32,
+        mut out_buf: [u8],
+        mut out_sid: [u8],
+        mut out_meta: BdHttpMeta,
+    ) -> i32 = "bd_api_http_read_req"
+    fn http_send_resp(
+        fd: i32,
+        status: i32,
+        sid: [u8],
+        body: [u8],
+        enc_pref: u32,
+        keep_alive: u32,
+        comp_level: u32,
+    ) -> i32 = "bd_api_http_send_resp"
+    fn http_classify_static_rpc(
+        body: [u8],
+        mut out_id: [u8],
+        mut out_id_len: u64,
+    ) -> i32 = "bd_api_http_classify_static_rpc"
+    fn http_send_static_rpc(
+        fd: i32,
+        sid: [u8],
+        id_tok: [u8],
+        result_obj: [u8],
+        enc_pref: u32,
+        keep_alive: u32,
+    ) -> i32 = "bd_api_http_send_static_rpc"
+    fn http_extract_result_obj(
+        resp: [u8],
+        mut out_buf: [u8],
+    ) -> u64 = "bd_api_http_extract_result_obj"
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BdHttpMeta {
+    pub method: u32
+    pub flags: u32
+    pub enc_pref: u32
+    pub sid_len: u32
+    pub body_len: u32
+    pub pad: u32
+}
+
+pub fn empty_http_meta() -> BdHttpMeta {
+    BdHttpMeta { method: 0u32, flags: 0u32, enc_pref: 0u32, sid_len: 0u32, body_len: 0u32, pad: 0u32 }
+}
+
+pub fn empty_stats() -> BdStats {
+    BdStats {
+        entry_vaddr: 0u64,
+        end_vaddr: 0u64,
+        elapsed_ns: 0u64,
+        n_insts: 0u32,
+        n_bbs: 0u32,
+        ops_raw: 0u32,
+        ops_live: 0u32,
+        n_params: 0u32,
+        n_vars: 0u32,
+        n_callees: 0u32,
+        n_switches: 0u32,
+        opt_iters: 0u32,
+        code_bytes: 0u32,
+        has_ret: 0u8,
+        is_noreturn: 0u8,
+        has_irreducible: 0u8,
+        status: 0u8,
+    }
+}
+
+pub fn empty_batch_stats() -> BdBatchStats {
+    BdBatchStats {
+        funcs_ok: 0u64,
+        funcs_err: 0u64,
+        total_insts: 0u64,
+        total_bbs: 0u64,
+        total_ops_raw: 0u64,
+        total_ops_live: 0u64,
+        total_code_bytes: 0u64,
+        total_out_bytes: 0u64,
+        wall_ns: 0u64,
+    }
+}

@@ -1,0 +1,52 @@
+Package {
+    name: "blooddec"
+    version: "0.1.0"
+    entry: "blooddec.main"
+    deps: [
+        Dep { name: "binfmt", source: .Blood },
+        Dep { name: "mcp", source: .Blood },
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bd_api_ctx_new",
+            "bd_api_ctx_free",
+            "bd_api_ctx_reset",
+            "bd_api_run_desc",
+            "bd_api_run_desc_ex",
+            "bd_api_discover_funcs",
+            "bd_api_scan_strings",
+            "bd_api_batch_desc",
+            "bd_api_parse_eh_frame",
+            "bd_api_demangle",
+            "bd_api_build_xrefs",
+            "bd_api_build_callgraph_xrefs",
+            "bd_api_search_bytes",
+            "bd_api_dwarf_line_lookup",
+            "bd_api_parse_dwarf_types",
+            "bd_api_parse_pdb",
+            "bd_api_cache_open",
+            "bd_api_cache_close",
+            "bd_api_cache_tx",
+            "bd_api_cache_record_binary",
+            "bd_api_cache_get",
+            "bd_api_cache_put",
+            "bd_api_cache_count",
+            "bd_api_http_listen",
+            "bd_api_http_accept",
+            "bd_api_http_close",
+            "bd_api_http_read_req",
+            "bd_api_http_send_resp",
+            "bd_api_http_classify_static_rpc",
+            "bd_api_http_send_static_rpc",
+            "bd_api_http_extract_result_obj",
+        ]
+        common: Link {
+            libs: ["bd_native", "sqlite3", "z"]
+            ld_flags: ["-Lnative"]
+        }
+        linux: Link {
+            ld_flags: ["-pthread"]
+        }
+    }
+}

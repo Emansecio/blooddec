@@ -1,0 +1,205 @@
+namespace blooddec
+
+struct HttpSessionEntry {
+    id: str
+    session: mcp.Session
+}
+
+fn find_session_idx(sessions: [HttpSessionEntry], sid: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        if sessions[i].id == sid { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn send_empty_http(cfd: i32, status: i32, keep_alive: u32) needs { BdNative } {
+    let empty_s: [u8] = []
+    let empty_b: [u8] = []
+    let _ = BdNative.http_send_resp(cfd, status, empty_s, empty_b, 0u32, keep_alive, 1u32)
+}
+
+fn dispatch_mcp_body_bytes(
+    mut session: mcp.Session,
+    ctx_h: u64,
+    bin: LoadedBinary,
+    mut overlay: OverlayStore,
+    overlay_path: str,
+    body: [u8],
+) -> Option<std.bytes.Bytes> needs { std.sys.Fs, BdNative } {
+    match session.feed(body) {
+        .Some(ev) => {
+            match ev {
+                .CallTool { call } => {
+                    let res = handle_tool_call(ctx_h, bin, mut overlay, overlay_path, call)
+                    let _ = session.reply_tool(call.id, move res)
+                }
+                .ReadResource { request } => {
+                    let contents = handle_resource_read(bin, overlay, request.uri)
+                    if contents.is_empty() {
+                        let _ = session.reply_error(request.id, mcp.resource_not_found(request.uri))
+                    } else {
+                        let _ = try { session.reply_resource_contents(request.id, move contents)? } catch { _ => mcp.ReplyStatus.Unknown }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    let out_msgs = session.take_outbound()
+    for m in move out_msgs {
+        if m.bytes.len() > 0u64 {
+            return .Some(move m.bytes)
+        }
+    }
+    .None
+}
+
+fn serve_session_request(
+    cfd: i32,
+    mut session: mcp.Session,
+    ctx_h: u64,
+    bin: LoadedBinary,
+    mut overlay: OverlayStore,
+    overlay_path: str,
+    sid_bytes: [u8],
+    body: [u8],
+    enc_pref: u32,
+    keep_alive: u32,
+    mut id_buf: [u8],
+    mut tools_cache: Vec<u8>,
+    mut tools_len: u64,
+    mut res_cache: Vec<u8>,
+    mut res_len: u64,
+) needs { std.sys.Fs, BdNative } {
+    let id_len: u64 = 0u64
+    let rpc_kind = BdNative.http_classify_static_rpc(body, mut id_buf, mut id_len)
+    if rpc_kind == 1i32 && tools_len > 0u64 && id_len > 0u64 {
+        let tv: [u8] = tools_cache
+        let _ = BdNative.http_send_static_rpc(cfd, sid_bytes, id_buf[0u64..id_len], tv[0u64..tools_len], enc_pref, keep_alive)
+        return
+    }
+    if rpc_kind == 2i32 && res_len > 0u64 && id_len > 0u64 {
+        let rv: [u8] = res_cache
+        let _ = BdNative.http_send_static_rpc(cfd, sid_bytes, id_buf[0u64..id_len], rv[0u64..res_len], enc_pref, keep_alive)
+        return
+    }
+
+    let reply_opt = dispatch_mcp_body_bytes(mut session, ctx_h, bin, mut overlay, overlay_path, body)
+    match reply_opt {
+        .Some(rb) => {
+            let rv = rb.view_of()
+            if rpc_kind == 1i32 && tools_len == 0u64 && rv.len() > 0u64 {
+                let n = BdNative.http_extract_result_obj(rv, mut tools_cache)
+                if n > 0u64 { tools_len = n }
+            } else if rpc_kind == 2i32 && res_len == 0u64 && rv.len() > 0u64 {
+                let n = BdNative.http_extract_result_obj(rv, mut res_cache)
+                if n > 0u64 { res_len = n }
+            }
+            let _ = BdNative.http_send_resp(cfd, 200i32, sid_bytes, rv, enc_pref, keep_alive, 6u32)
+        }
+        .None => {
+            let empty_b: [u8] = []
+            let _ = BdNative.http_send_resp(cfd, 202i32, sid_bytes, empty_b, 0u32, keep_alive, 1u32)
+        }
+    }
+}
+
+pub fn serve_mcp_http(
+    ctx_h: u64,
+    bin: LoadedBinary,
+    mut overlay: OverlayStore,
+    overlay_path: str,
+    port: u16,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, BdNative } {
+    let lfd = BdNative.http_listen(port.to_u32())
+    if lfd < 0i32 {
+        std.sys.Stdio.eprintln("blooddec: failed to bind 127.0.0.1:${std.text.show(port.to_u64())}")
+        return
+    }
+    defer BdNative.http_close(lfd)
+    std.sys.Stdio.eprintln("blooddec mcp-http listening on http://127.0.0.1:${std.text.show(port.to_u64())}/mcp (keep-alive, gzip/deflate, 25 tools, 4 resources)")
+
+    let rx_buf = Vec.filled<u8>(262144u64, 0u8)
+    let sid_buf = Vec.filled<u8>(64u64, 0u8)
+    let id_buf = Vec.filled<u8>(128u64, 0u8)
+    let tools_cache = Vec.filled<u8>(16384u64, 0u8)
+    let tools_len: u64 = 0u64
+    let res_cache = Vec.filled<u8>(4096u64, 0u8)
+    let res_len: u64 = 0u64
+
+    let sessions: Vec<HttpSessionEntry> = []
+    let seq: u64 = 1u64
+    let running = true
+    while running {
+        let cfd = BdNative.http_accept(lfd)
+        if cfd < 0i32 { continue }
+
+        let keep_conn = true
+        while keep_conn {
+            let meta = empty_http_meta()
+            let rrc = BdNative.http_read_req(cfd, mut rx_buf, mut sid_buf, mut meta)
+            if rrc != 0i32 {
+                if (meta.flags & 8u32) == 0u32 {
+                    send_empty_http(cfd, 400i32, 0u32)
+                }
+                break
+            }
+            let loopback_ok = (meta.flags & 1u32) != 0u32
+            let path_is_mcp = (meta.flags & 2u32) != 0u32
+            let keep_alive_u: u32 = if (meta.flags & 4u32) != 0u32 { 1u32 } else { 0u32 }
+            if keep_alive_u == 0u32 { keep_conn = false }
+
+            if !loopback_ok {
+                send_empty_http(cfd, 403i32, keep_alive_u)
+            } else if !path_is_mcp {
+                send_empty_http(cfd, 404i32, keep_alive_u)
+            } else if meta.method == 3u32 {
+                send_empty_http(cfd, 204i32, keep_alive_u)
+            } else if meta.method != 1u32 {
+                send_empty_http(cfd, 405i32, keep_alive_u)
+            } else {
+                let sv: [u8] = sid_buf
+                let req_sid = if meta.sid_len > 0u32 {
+                    try { std.text.from_utf8_slice(sv[0u64..meta.sid_len.to_u64()])?.clone() } catch { _ => "" }
+                } else { "" }
+                let rv: [u8] = rx_buf
+                let body = rv[0u64..meta.body_len.to_u64()]
+                let idx_opt: Option<u64> = if req_sid.is_empty() { .None } else { find_session_idx(sessions, req_sid) }
+                match idx_opt {
+                    .Some(idx) => {
+                        let sbytes: [u8] = req_sid
+                        serve_session_request(
+                            cfd, mut sessions[idx].session, ctx_h, bin, mut overlay, overlay_path,
+                            sbytes, body, meta.enc_pref, keep_alive_u,
+                            mut id_buf, mut tools_cache, mut tools_len, mut res_cache, mut res_len,
+                        )
+                    }
+                    .None => {
+                        let new_sid = "bd-${std.text.show(seq)}"
+                        seq = seq + 1u64
+                        let cat = try { build_catalog()? } catch { _ => {
+                            send_empty_http(cfd, 500i32, 0u32)
+                            break
+                        }}
+                        let scfg = mcp.Session.Config.new("blooddec", "0.4.2")
+                        let sess = try { mcp.Session.new(move scfg, move cat)? } catch { _ => {
+                            send_empty_http(cfd, 500i32, 0u32)
+                            break
+                        }}
+                        let nsbytes: [u8] = new_sid
+                        serve_session_request(
+                            cfd, mut sess, ctx_h, bin, mut overlay, overlay_path,
+                            nsbytes, body, meta.enc_pref, keep_alive_u,
+                            mut id_buf, mut tools_cache, mut tools_len, mut res_cache, mut res_len,
+                        )
+                        sessions.push(HttpSessionEntry { id: new_sid, session: move sess })
+                    }
+                }
+            }
+        }
+        BdNative.http_close(cfd)
+    }
+}

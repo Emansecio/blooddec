@@ -1,0 +1,12 @@
+.blood/
+build/
+gmon.out
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/blooddec
+native/libbd_native.a

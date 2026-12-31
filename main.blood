@@ -1,0 +1,607 @@
+namespace blooddec
+
+fn usage() -> str {
+    "blooddec 0.4.2 — ultra-fast agent-first native decompiler (Blood + C11)\nUsage:\n  blooddec info <bin> [--json]\n  blooddec sections <bin> [--json]\n  blooddec imports <bin> [--filter STR] [--limit N] [--json]\n  blooddec exports <bin> [--filter STR] [--limit N] [--json]\n  blooddec funcs <bin> [--filter STR] [--limit N] [--json]\n  blooddec types <bin>\n  blooddec rtti <bin>\n  blooddec pdb <file.pdb>\n  blooddec decompile <bin> <sym|0xADDR> [--overlay PATH] [--cache DB] [--lines] [--json]\n  blooddec disasm <bin> <sym|0xADDR> [--overlay PATH] [--cache DB] [--lines] [--json]\n  blooddec ir <bin> <sym|0xADDR> [--raw] [--cache DB] [--json]\n  blooddec cfg <bin> <sym|0xADDR> [--cache DB] [--json]\n  blooddec xrefs <bin> <sym|0xADDR> [--json]\n  blooddec callgraph <bin> [--filter STR] [--limit N] [--json]\n  blooddec strings <bin> [--min-len N] [--limit N] [--json]\n  blooddec hexdump <bin> <0xADDR> [LEN] [--json]\n  blooddec search <bin> <HEX_PATTERN> [--limit N] [--json]\n  blooddec demangle <SYM>\n  blooddec diff <binA> <binB> [--overlay PATH]\n  blooddec export-c <bin> --out DIR [--overlay PATH]\n  blooddec cache <bin> --cache DB [--warm] [--overlay PATH]\n  blooddec batch <bin> [--jobs N] [--out DIR] [--json]\n  blooddec annotate <bin> --overlay PATH [--addr 0xADDR] [--name N] [--comment C] [--sig S] [--struct NAME --fields SPEC [--size N]] [--undo]\n  blooddec patch <bin> --overlay PATH [--addr 0xADDR --bytes HEX] [--out OUT_BIN]\n  blooddec mcp <bin> [--overlay PATH]\n  blooddec mcp-http <bin> [--port N] [--overlay PATH]\n"
+}
+
+fn flag_val(args: [str], name: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == name { return args[i + 1u64].clone() }
+        i = i + 1u64
+    }
+    ""
+}
+
+fn has_flag(args: [str], name: str) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == name { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn print_info_text(bin: LoadedBinary) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("file:      ")
+    b.push_str(bin.path)
+    b.push_str("\nformat:    ")
+    b.push_str(bin.format)
+    b.push_str("\narch:      ")
+    b.push_str(bin.arch_name)
+    b.push_str("\nentry:     ")
+    b.push_str(hex_u64(bin.entry_vaddr))
+    b.push_str("\nsize:      ")
+    b.push_u64(bin.bytes.len())
+    b.push_str(" bytes\nsections:  ")
+    b.push_u64(bin.sections.len())
+    b.push_str("\nsymbols:   ")
+    b.push_u64(bin.sym_descs.len())
+    b.push_str("\nimports:   ")
+    b.push_u64(bin.imports.len())
+    b.push_str("\nexports:   ")
+    b.push_u64(bin.exports.len())
+    b.push_str("\neh_funcs:  ")
+    b.push_u64(bin.eh_count)
+    b.push_str("\ndwarf_ln:  ")
+    b.push_str(if bin.debug_line_size > 0u64 { "yes" } else { "no" })
+    b.push_str("\nfunctions: ")
+    b.push_u64(bin.funcs.len())
+    b.push_byte(10u8)
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+fn print_sections_text(bin: LoadedBinary) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    let i: u64 = 0u64
+    while i < bin.sections.len() {
+        let s = bin.sections[i]
+        b.push_str(hex_u64(s.vaddr))
+        b.push_str("\t")
+        b.push_str(format_flags_rwx(s.flags))
+        b.push_str("\t")
+        b.push_u64(s.size)
+        b.push_str("\t")
+        b.push_str(s.name)
+        b.push_byte(10u8)
+        i = i + 1u64
+    }
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+fn print_imports_text(bin: LoadedBinary, filter: str, limit: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let needle = std.text.ascii_lower_str(filter)
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    let cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bin.imports.len() && cnt < limit {
+        let imp = bin.imports[i]
+        if needle.is_empty() || std.text.ascii_lower_str(imp.name).contains(needle) {
+            b.push_str(hex_u64(imp.got_addr))
+            b.push_str("\t")
+            b.push_str(hex_u64(imp.plt_addr))
+            b.push_str("\t")
+            b.push_str(imp.name)
+            b.push_byte(10u8)
+            cnt = cnt + 1u64
+        }
+        i = i + 1u64
+    }
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+fn print_exports_text(bin: LoadedBinary, filter: str, limit: u64) needs { std.sys.Stdio, BdNative } fails { std.sys.IoError } {
+    let needle = std.text.ascii_lower_str(filter)
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    let cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bin.exports.len() && cnt < limit {
+        let ex = bin.exports[i]
+        if needle.is_empty() || std.text.ascii_lower_str(ex.name).contains(needle) {
+            b.push_str(hex_u64(ex.addr))
+            b.push_str("\t")
+            b.push_u64(ex.size)
+            b.push_str("\t")
+            b.push_str(demangle_name(ex.name))
+            b.push_byte(10u8)
+            cnt = cnt + 1u64
+        }
+        i = i + 1u64
+    }
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+fn print_funcs_text(bin: LoadedBinary, overlay: OverlayStore, filter: str, limit: u64) needs { std.sys.Stdio, BdNative } fails { std.sys.IoError } {
+    let needle = std.text.ascii_lower_str(filter)
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bin.funcs.len() && count < limit {
+        let f = bin.funcs[i]
+        let name = if f.name.is_empty() { "sub_${hex_u64(f.addr)}" } else { f.name.clone() }
+        let oi: u64 = 0u64
+        while oi < overlay.entries.len() {
+            if overlay.entries[oi].addr == f.addr && !overlay.entries[oi].name.is_empty() {
+                name = overlay.entries[oi].name.clone()
+            }
+            oi = oi + 1u64
+        }
+        let disp = if name.starts_with("_Z") { demangle_name(name) } else { name.clone() }
+        if needle.is_empty() || std.text.ascii_lower_str(disp).contains(needle) || std.text.ascii_lower_str(name).contains(needle) || hex_u64(f.addr).contains(needle) {
+            b.push_str(hex_u64(f.addr))
+            b.push_str("\t")
+            b.push_u64(f.size)
+            b.push_str("\t")
+            b.push_str(disp)
+            b.push_byte(10u8)
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+fn print_strings_text(bin: LoadedBinary, min_len: u32, limit: u64) needs { std.sys.Stdio, BdNative } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    let emitted: u64 = 0u64
+    let bview: [u8] = bin.bytes
+    let si: u64 = 0u64
+    while si < bin.sections.len() && emitted < limit {
+        let s = bin.sections[si]
+        let is_str_sec = (s.flags & 4u32) == 0u32 && (s.name == ".rodata" || s.name == ".data.rel.ro" || s.name == ".data")
+        if is_str_sec && s.size > 0u64 && s.file_off <= bview.len() && s.size <= bview.len() - s.file_off {
+            let rem = limit - emitted
+            let cap: u64 = if rem > 4096u64 { 4096u64 } else { rem }
+            let addrs = Vec.filled<u64>(cap, 0u64)
+            let lens = Vec.filled<u32>(cap, 0u32)
+            let n = BdNative.scan_strings(bview[s.file_off..(s.file_off + s.size)], s.vaddr, min_len, mut addrs, mut lens)
+            let i: u64 = 0u64
+            while i < n && emitted < limit {
+                let off = s.file_off + (addrs[i] - s.vaddr)
+                let slen = lens[i].to_u64()
+                b.push_str(hex_u64(addrs[i]))
+                b.push_str("\t")
+                if off <= bview.len() && slen <= bview.len() - off {
+                    b.push_bytes(bview[off..(off + slen)])
+                }
+                b.push_byte(10u8)
+                emitted = emitted + 1u64
+                i = i + 1u64
+            }
+        }
+        si = si + 1u64
+    }
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+fn print_hexdump_text(bin: LoadedBinary, addr: u64, len: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let take = if len == 0u64 { 64u64 } else if len > 4096u64 { 4096u64 } else { len }
+    let data = read_vaddr_bytes(bin, addr, take)
+    let b = std.bytes.Bytes.with_capacity(data.len() * 5u64 + 64u64)
+    let off: u64 = 0u64
+    while off < data.len() {
+        b.push_str(hex_u64(addr + off))
+        b.push_str(": ")
+        let col: u64 = 0u64
+        while col < 16u64 {
+            if off + col < data.len() {
+                b.push_str(hex_byte(data[off + col]))
+                b.push_byte(32u8)
+            } else {
+                b.push_str("   ")
+            }
+            col = col + 1u64
+        }
+        b.push_str(" |")
+        col = 0u64
+        while col < 16u64 && off + col < data.len() {
+            let c = data[off + col]
+            b.push_byte(if c >= 32u8 && c <= 126u8 { c } else { 46u8 })
+            col = col + 1u64
+        }
+        b.push_str("|\n")
+        off = off + 16u64
+    }
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+fn run_batch(bin: LoadedBinary, jobs: u32, out_dir: str, as_json: bool) needs { std.sys.Stdio, std.sys.Fs, BdNative } fails { std.sys.IoError } {
+    if !out_dir.is_empty() {
+        try { std.sys.Fs.make_dir_all(out_dir)? } catch { _ => {} }
+    }
+    let entries: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < bin.funcs.len() {
+        let f = bin.funcs[i]
+        entries.push(f.addr)
+        ends.push(if f.size > 0u64 { f.addr + f.size } else { 0u64 })
+        i = i + 1u64
+    }
+    let stats = empty_batch_stats()
+    let out_bytes: [u8] = out_dir
+    let _rc = BdNative.batch_desc(
+        bin.bytes,
+        bin.str_blob.view_of(),
+        bin.arch,
+        bin.cc,
+        jobs,
+        bin.seg_descs,
+        bin.sym_descs,
+        entries,
+        ends,
+        out_bytes,
+        mut stats,
+    )
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    if as_json {
+        b.push_str("{\"funcs_ok\":")
+        b.push_u64(stats.funcs_ok)
+        b.push_str(",\"funcs_err\":")
+        b.push_u64(stats.funcs_err)
+        b.push_str(",\"insts\":")
+        b.push_u64(stats.total_insts)
+        b.push_str(",\"bbs\":")
+        b.push_u64(stats.total_bbs)
+        b.push_str(",\"ops_raw\":")
+        b.push_u64(stats.total_ops_raw)
+        b.push_str(",\"ops_live\":")
+        b.push_u64(stats.total_ops_live)
+        b.push_str(",\"code_bytes\":")
+        b.push_u64(stats.total_code_bytes)
+        b.push_str(",\"out_bytes\":")
+        b.push_u64(stats.total_out_bytes)
+        b.push_str(",\"wall_ns\":")
+        b.push_u64(stats.wall_ns)
+        b.push_str(",\"threads\":")
+        b.push_u64(jobs.to_u64())
+        b.push_str("}\n")
+    } else {
+        let ms = stats.wall_ns / 1000000u64
+        let rem_us = (stats.wall_ns % 1000000u64) / 1000u64
+        b.push_str("batch: ")
+        b.push_u64(stats.funcs_ok)
+        b.push_str(" ok, ")
+        b.push_u64(stats.funcs_err)
+        b.push_str(" err | ")
+        b.push_u64(stats.total_insts)
+        b.push_str(" insts | ")
+        b.push_u64(stats.total_code_bytes)
+        b.push_str(" code B | ir ")
+        b.push_u64(stats.total_ops_raw)
+        b.push_str("->")
+        b.push_u64(stats.total_ops_live)
+        b.push_str(" | ")
+        b.push_u64(ms)
+        b.push_str(".")
+        if rem_us < 100u64 { b.push_byte(48u8) }
+        if rem_us < 10u64 { b.push_byte(48u8) }
+        b.push_u64(rem_us)
+        b.push_str(" ms (")
+        b.push_u64(jobs.to_u64())
+        b.push_str(" threads)\n")
+    }
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+fn annotate_with_dwarf_lines(bin: LoadedBinary, text: str, entry_addr: u64, is_disasm: bool) -> str needs { BdNative } {
+    if bin.debug_line_size == 0u64 { return text.clone() }
+    if !is_disasm {
+        let loc = lookup_dwarf_line_native(bin, entry_addr)
+        if loc.is_empty() { return text.clone() }
+        return "// source: ${loc}\n${text}"
+    }
+    let b = std.bytes.Bytes.with_capacity(text.len() + 512u64)
+    let lines = text.split("\n")
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        if !line.is_empty() {
+            let parts = line.split(":")
+            let loc = if parts.len() > 0u64 {
+                match parse_addr_u64(parts[0]) {
+                    .Some(va) => lookup_dwarf_line_native(bin, va)
+                    .None => ""
+                }
+            } else { "" }
+            b.push_str(line)
+            if !loc.is_empty() {
+                b.push_str("\t// ")
+                b.push_str(loc)
+            }
+            b.push_byte(10u8)
+        }
+        i = i + 1u64
+    }
+    try { b.to_str()? } catch { _ => text.clone() }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    provide { std.Unsafe, BdNative } {
+        let args = std.os.args()
+        if args.len() < 2u64 || args[0] == "-h" || args[0] == "--help" {
+            std.sys.Stdio.write_out(usage())?
+            return
+        }
+        let cmd = args[0].clone()
+        let path = args[1].clone()
+        let as_json = has_flag(args, "--json")
+        let overlay_path = flag_val(args, "--overlay")
+        let cache_path = flag_val(args, "--cache")
+
+        if cmd == "demangle" {
+            let dm = demangle_name(path)
+            if as_json {
+                std.sys.Stdio.write_out("{\"raw\":${std.json.encode<str>(path)},\"demangled\":${std.json.encode<str>(dm)}}\n")?
+            } else {
+                std.sys.Stdio.write_out("${dm}\n")?
+            }
+            return
+        }
+
+        if cmd == "annotate" {
+            if overlay_path.is_empty() {
+                std.sys.Stdio.eprintln("blooddec: annotate requires --overlay PATH")
+                return
+            }
+            let ov = overlay_load(overlay_path)
+            if has_flag(args, "--undo") {
+                let ok = overlay_undo(mut ov)
+                overlay_save(ov, overlay_path)?
+                std.sys.Stdio.write_out("{\"ok\":${if ok { "true" } else { "false" }},\"action\":\"undo\"}\n")?
+                return
+            }
+            let st_name = flag_val(args, "--struct")
+            if !st_name.is_empty() {
+                let sz_s = flag_val(args, "--size")
+                let sz = if sz_s.is_empty() { 0u32 } else { try { std.num.parse_u64(sz_s)?.to_u32() } catch { _ => 0u32 } }
+                overlay_define_struct(mut ov, st_name, sz, flag_val(args, "--fields"))
+                overlay_save(ov, overlay_path)?
+                std.sys.Stdio.write_out("{\"ok\":true,\"struct\":${std.json.encode<str>(st_name)}}\n")?
+                return
+            }
+            let addr_s = flag_val(args, "--addr")
+            let .Some(addr) = parse_addr_u64(addr_s) else {
+                std.sys.Stdio.eprintln("blooddec: annotate requires valid --addr 0x...")
+                return
+            }
+            overlay_upsert(mut ov, addr, flag_val(args, "--name"), flag_val(args, "--comment"), flag_val(args, "--sig"))
+            overlay_save(ov, overlay_path)?
+            std.sys.Stdio.write_out("{\"ok\":true,\"addr\":\"${hex_u64(addr)}\"}\n")?
+            return
+        }
+
+        if cmd == "pdb" {
+            std.sys.Stdio.write_out(parse_pdb_file_json(path))?
+            return
+        }
+
+        let want_hash = cmd == "cache" || cmd == "diff" || cmd == "mcp" || cmd == "mcp-http" ||
+                        (cmd == "info" && as_json) || !cache_path.is_empty()
+        let bin = try { load_binary_opts(path, want_hash)? } catch { _ => {
+            std.sys.Stdio.eprintln("blooddec: failed to load binary: ${path}")
+            return
+        }}
+        let ov = overlay_load(overlay_path)
+        if cmd == "types" {
+            std.sys.Stdio.write_out(extract_dwarf_types_json(bin))?
+            return
+        }
+        if cmd == "rtti" {
+            std.sys.Stdio.write_out(extract_rtti_vtables_json(bin))?
+            return
+        }
+        if cmd == "diff" {
+            if args.len() < 3u64 {
+                std.sys.Stdio.eprintln("blooddec: diff requires <binA> <binB>")
+                return
+            }
+            let bin_b = try { load_binary(args[2])? } catch { _ => {
+                std.sys.Stdio.eprintln("blooddec: failed to load binary: ${args[2]}")
+                return
+            }}
+            let ov_b = overlay_empty()
+            std.sys.Stdio.write_out(diff_binaries_json(bin, ov, bin_b, ov_b))?
+            return
+        }
+        if cmd == "decompile" || cmd == "disasm" || cmd == "ir" || cmd == "cfg" || cmd == "export-c" || cmd == "cache" || cmd == "mcp" || cmd == "mcp-http" {
+            merge_dwarf_into_overlay(bin, mut ov)
+        }
+
+        if cmd == "patch" {
+            let addr_s = flag_val(args, "--addr")
+            let bytes_s = flag_val(args, "--bytes")
+            if !addr_s.is_empty() && !bytes_s.is_empty() {
+                let .Some(addr) = parse_addr_u64(addr_s) else {
+                    std.sys.Stdio.eprintln("blooddec: patch requires valid --addr 0x...")
+                    return
+                }
+                overlay_add_patch(mut ov, addr, bytes_s)
+                if !overlay_path.is_empty() { overlay_save(ov, overlay_path)? }
+            }
+            let out_bin = flag_val(args, "--out")
+            if !out_bin.is_empty() {
+                let patched = apply_byte_patches(bin, ov)
+                std.sys.Fs.write(out_bin, patched)?
+            }
+            std.sys.Stdio.write_out("{\"ok\":true,\"patches\":${std.text.show(ov.patches.len())}}\n")?
+            return
+        }
+
+        if cmd == "info" {
+            if as_json { std.sys.Stdio.write_out("${format_info_json(bin)}\n")? }
+            else { print_info_text(bin)? }
+            return
+        }
+        if cmd == "sections" {
+            if as_json { std.sys.Stdio.write_out("${format_sections_json(bin)}\n")? }
+            else { print_sections_text(bin)? }
+            return
+        }
+        if cmd == "imports" {
+            let filter = flag_val(args, "--filter")
+            let lim_s = flag_val(args, "--limit")
+            let lim = if lim_s.is_empty() { 200u64 } else { try { std.num.parse_u64(lim_s)? } catch { _ => 200u64 } }
+            if as_json { std.sys.Stdio.write_out("${format_imports_json(bin, filter, lim)}\n")? }
+            else { print_imports_text(bin, filter, lim)? }
+            return
+        }
+        if cmd == "exports" {
+            let filter = flag_val(args, "--filter")
+            let lim_s = flag_val(args, "--limit")
+            let lim = if lim_s.is_empty() { 200u64 } else { try { std.num.parse_u64(lim_s)? } catch { _ => 200u64 } }
+            if as_json { std.sys.Stdio.write_out("${format_exports_json(bin, filter, lim)}\n")? }
+            else { print_exports_text(bin, filter, lim)? }
+            return
+        }
+        if cmd == "funcs" {
+            let filter = flag_val(args, "--filter")
+            let lim_s = flag_val(args, "--limit")
+            let lim = if lim_s.is_empty() { 200u64 } else { try { std.num.parse_u64(lim_s)? } catch { _ => 200u64 } }
+            if as_json { std.sys.Stdio.write_out("${format_funcs_json(bin, ov, filter, lim)}\n")? }
+            else { print_funcs_text(bin, ov, filter, lim)? }
+            return
+        }
+        if cmd == "strings" {
+            let min_s = flag_val(args, "--min-len")
+            let min_len = if min_s.is_empty() { 4u32 } else { try { std.num.parse_u64(min_s)?.to_u32() } catch { _ => 4u32 } }
+            let lim_s = flag_val(args, "--limit")
+            let lim = if lim_s.is_empty() { 200u64 } else { try { std.num.parse_u64(lim_s)? } catch { _ => 200u64 } }
+            if as_json { std.sys.Stdio.write_out("${format_strings_json(bin, min_len, lim)}\n")? }
+            else { print_strings_text(bin, min_len, lim)? }
+            return
+        }
+        if cmd == "callgraph" {
+            let filter = flag_val(args, "--filter")
+            let lim_s = flag_val(args, "--limit")
+            let lim = if lim_s.is_empty() { 200u64 } else { try { std.num.parse_u64(lim_s)? } catch { _ => 200u64 } }
+            std.sys.Stdio.write_out("${format_callgraph_json(bin, ov, filter, lim)}\n")?
+            return
+        }
+        if cmd == "hexdump" {
+            if args.len() < 3u64 {
+                std.sys.Stdio.eprintln("blooddec: hexdump requires 0xADDR")
+                return
+            }
+            let .Some(addr) = parse_addr_u64(args[2]) else {
+                std.sys.Stdio.eprintln("blooddec: invalid address")
+                return
+            }
+            let len: u64 = if args.len() >= 4u64 && !args[3].starts_with("--") {
+                try { std.num.parse_u64(args[3])? } catch { _ => 64u64 }
+            } else { 64u64 }
+            if as_json { std.sys.Stdio.write_out("${format_bytes_json(bin, addr, len)}\n")? }
+            else { print_hexdump_text(bin, addr, len)? }
+            return
+        }
+        if cmd == "search" {
+            if args.len() < 3u64 {
+                std.sys.Stdio.eprintln("blooddec: search requires HEX_PATTERN")
+                return
+            }
+            let lim_s = flag_val(args, "--limit")
+            let lim = if lim_s.is_empty() { 100u64 } else { try { std.num.parse_u64(lim_s)? } catch { _ => 100u64 } }
+            let (pat, mask) = parse_aob_pattern(args[2])
+            let hits = search_binary_bytes(bin, pat, mask, lim)
+            std.sys.Stdio.write_out("${format_hits_json(hits, args[2])}\n")?
+            return
+        }
+        if cmd == "batch" {
+            let j_s = flag_val(args, "--jobs")
+            let jobs = if j_s.is_empty() { 4u32 } else { try { std.num.parse_u64(j_s)?.to_u32() } catch { _ => 4u32 } }
+            run_batch(bin, jobs, flag_val(args, "--out"), as_json)?
+            return
+        }
+
+        let ctx_h = BdNative.ctx_new()
+        defer BdNative.ctx_free(ctx_h)
+
+        if cmd == "export-c" {
+            let out_dir = flag_val(args, "--out")
+            if out_dir.is_empty() {
+                std.sys.Stdio.eprintln("blooddec: export-c requires --out DIR")
+                return
+            }
+            let (ok_c, err_c) = export_c_project(ctx_h, bin, ov, out_dir)?
+            std.sys.Stdio.write_out("{\"ok\":true,\"out_dir\":${std.json.encode<str>(out_dir)},\"funcs_ok\":${std.text.show(ok_c)},\"funcs_err\":${std.text.show(err_c)}}\n")?
+            return
+        }
+        if cmd == "cache" {
+            if cache_path.is_empty() {
+                std.sys.Stdio.eprintln("blooddec: cache requires --cache DB")
+                return
+            }
+            if has_flag(args, "--warm") {
+                let n = cache_warm_binary(cache_path, ctx_h, bin, ov)
+                std.sys.Stdio.write_out("{\"ok\":true,\"warmed\":${std.text.show(n)},\"blake3\":${std.json.encode<str>(bin.blake3_hex)}}\n")?
+            } else {
+                std.sys.Stdio.write_out(cache_stats_json(cache_path, bin.blake3_hex))?
+            }
+            return
+        }
+        if cmd == "mcp" {
+            serve_mcp_stdio(ctx_h, bin, mut ov, overlay_path)
+            return
+        }
+        if cmd == "mcp-http" {
+            let p_s = flag_val(args, "--port")
+            let port: u16 = if p_s.is_empty() { 8765u16 } else { try { std.num.parse_u64(p_s)?.to_u16() } catch { _ => 8765u16 } }
+            serve_mcp_http(ctx_h, bin, mut ov, overlay_path, port)
+            return
+        }
+
+        if args.len() < 3u64 {
+            std.sys.Stdio.eprintln("blooddec: missing target symbol or 0xADDR")
+            return
+        }
+        let target = args[2].clone()
+        let .Some((addr, end_addr)) = resolve_target(bin, ov, target) else {
+            std.sys.Stdio.eprintln("blooddec: target not found: ${target}")
+            return
+        }
+        if cmd == "xrefs" {
+            std.sys.Stdio.write_out("${format_xrefs_json(bin, ov, addr)}\n")?
+            return
+        }
+        let mode: i32 = if cmd == "decompile" { if as_json { MODE_C_JSON } else { MODE_C } }
+            else if cmd == "disasm" { if as_json { MODE_DISASM_JSON } else { MODE_DISASM } }
+            else if cmd == "ir" { if as_json { MODE_IR_JSON } else if has_flag(args, "--raw") { MODE_IR_RAW } else { MODE_IR_OPT } }
+            else if cmd == "cfg" { if as_json { MODE_CFG_JSON } else { MODE_CFG_MERMAID } }
+            else {
+                std.sys.Stdio.eprintln(usage())
+                return
+            }
+        let ov_h = if !cache_path.is_empty() { overlay_digest_hex(ov) } else { "" }
+        let cached: Option<str> = if !cache_path.is_empty() { cache_get_artifact(cache_path, bin.blake3_hex, addr, mode, ov_h) } else { .None }
+        let text = match cached {
+            .Some(ct) => ct,
+            .None => {
+                let (rc, fresh, _st) = run_engine(ctx_h, bin, ov, addr, end_addr, mode)
+                if rc != 0i32 {
+                    std.sys.Stdio.eprintln("blooddec: engine error ${std.text.show(rc)}")
+                    return
+                }
+                if !cache_path.is_empty() {
+                    cache_put_artifact(cache_path, bin.blake3_hex, addr, mode, ov_h, fresh)
+                }
+                fresh
+            }
+        }
+        let out_text = if has_flag(args, "--lines") && !as_json && (cmd == "decompile" || cmd == "disasm") {
+            annotate_with_dwarf_lines(bin, text, addr, cmd == "disasm")
+        } else { text }
+        std.sys.Stdio.write_out(out_text)?
+    }
+}
+
+test "parses hex, decimal, and aob patterns" {
+    assert parse_addr_u64("0x401000") == .Some(0x401000u64)
+    assert parse_addr_u64("0Xff") == .Some(255u64)
+    assert parse_addr_u64("1234") == .Some(1234u64)
+    assert parse_addr_u64("main") == .None
+    let (p, m) = parse_aob_pattern("f3 0f ?? fa")
+    assert p.len() == 4u64
+    assert p[0] == 0xF3u8
+    assert m[2] == 0u8
+}

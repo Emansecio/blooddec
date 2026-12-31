@@ -1,0 +1,56 @@
+# PowerPC 32-bit SLEIGH specification for blooddec (decoder + P-code -> micro-IR)
+define endian = big;
+
+define token instr(32)
+    opcd  = (26, 31)
+    rd    = (21, 25)
+    ra    = (16, 20)
+    rb    = (11, 15)
+    xo    = (1, 10)
+    rc    = (0, 0)
+    bo    = (21, 25)
+    bi    = (16, 20)
+    spr   = (11, 20)
+    simm  = (0, 15) signed
+    uimm  = (0, 15)
+    li    = (2, 25) signed
+    lk    = (0, 0)
+    aa    = (1, 1)
+    bd    = (2, 15) signed
+;
+
+:nop                  is opcd=24 & rd=0 & ra=0 & uimm=0 { }
+:blr                  is opcd=19 & bo=20 & bi=0 & xo=16 & lk=0 { return; }
+:mflr  rd             is opcd=31 & spr=256 & xo=339 & rc=0 { rd = lr; }
+:mtlr  rd             is opcd=31 & spr=256 & xo=467 & rc=0 { lr = rd; }
+:b     li             is opcd=18 & aa=0 & lk=0 { goto li; }
+:bl    li             is opcd=18 & aa=0 & lk=1 { call li; }
+:blt   bd             is opcd=16 & bo=12 & bi=0 & aa=0 & lk=0 { if (lt) goto bd; }
+:bge   bd             is opcd=16 & bo=4 & bi=0 & aa=0 & lk=0 { if (ge) goto bd; }
+:bgt   bd             is opcd=16 & bo=12 & bi=1 & aa=0 & lk=0 { if (gt) goto bd; }
+:ble   bd             is opcd=16 & bo=4 & bi=1 & aa=0 & lk=0 { if (le) goto bd; }
+:beq   bd             is opcd=16 & bo=12 & bi=2 & aa=0 & lk=0 { if (eq) goto bd; }
+:bne   bd             is opcd=16 & bo=4 & bi=2 & aa=0 & lk=0 { if (ne) goto bd; }
+:addi  rd, ra, simm   is opcd=14 { rd = ra + simm; }
+:addis rd, ra, simm   is opcd=15 { rd = ra + (simm << 16); }
+:ori   ra, rd, uimm   is opcd=24 { ra = rd | uimm; }
+:xori  ra, rd, uimm   is opcd=26 { ra = rd ^ uimm; }
+:andi. ra, rd, uimm   is opcd=28 { ra = rd & uimm; }
+:cmpwi ra, simm       is opcd=11 & rd=0 { cmp ra, simm; }
+:cmplwi ra, uimm      is opcd=10 & rd=0 { cmp ra, uimm; }
+:lwz   rd, simm(ra)   is opcd=32 { rd = *[ram]:4 (ra + simm); }
+:lbz   rd, simm(ra)   is opcd=34 { rd = *[ram]:1 (ra + simm); }
+:stw   rd, simm(ra)   is opcd=36 { *[ram]:4 (ra + simm) = rd; }
+:stb   rd, simm(ra)   is opcd=38 { *[ram]:1 (ra + simm) = rd; }
+:lhz   rd, simm(ra)   is opcd=40 { rd = *[ram]:2 (ra + simm); }
+:sth   rd, simm(ra)   is opcd=44 { *[ram]:2 (ra + simm) = rd; }
+:add   rd, ra, rb     is opcd=31 & xo=266 & rc=0 { rd = ra + rb; }
+:subf  rd, ra, rb     is opcd=31 & xo=40 & rc=0 { rd = rb - ra; }
+:mullw rd, ra, rb     is opcd=31 & xo=235 & rc=0 { rd = ra * rb; }
+:divw  rd, ra, rb     is opcd=31 & xo=491 & rc=0 { rd = ra / rb; }
+:and   ra, rd, rb     is opcd=31 & xo=28 & rc=0 { ra = rd & rb; }
+:or    ra, rd, rb     is opcd=31 & xo=444 & rc=0 { ra = rd | rb; }
+:xor   ra, rd, rb     is opcd=31 & xo=316 & rc=0 { ra = rd ^ rb; }
+:slw   ra, rd, rb     is opcd=31 & xo=24 & rc=0 { ra = rd << rb; }
+:srw   ra, rd, rb     is opcd=31 & xo=536 & rc=0 { ra = rd >> rb; }
+:sraw  ra, rd, rb     is opcd=31 & xo=792 & rc=0 { ra = rd s>> rb; }

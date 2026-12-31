@@ -1,0 +1,695 @@
+namespace blooddec
+
+@derive(std.Json)
+struct TargetArg {
+    target: str
+    raw: bool = false
+}
+
+@derive(std.Json)
+struct ListArgs {
+    filter: str = ""
+    limit: u64 = 200u64
+}
+
+@derive(std.Json)
+struct StringsArgs {
+    min_len: u32 = 4u32
+    limit: u64 = 200u64
+}
+
+@derive(std.Json)
+struct ReadBytesArgs {
+    addr: str
+    len: u64 = 64u64
+}
+
+@derive(std.Json)
+struct SearchBytesArgs {
+    pattern: str
+    limit: u64 = 100u64
+}
+
+@derive(std.Json)
+struct ConstArgs {
+    value: str
+    width: u32 = 4u32
+    limit: u64 = 100u64
+}
+
+@derive(std.Json)
+struct RenameArgs {
+    addr: str
+    name: str
+}
+
+@derive(std.Json)
+struct CommentArgs {
+    addr: str
+    comment: str
+}
+
+@derive(std.Json)
+struct SigArgs {
+    addr: str
+    signature: str
+}
+
+@derive(std.Json)
+struct StructArgs {
+    name: str
+    fields: str = ""
+    size: u32 = 0u32
+}
+
+@derive(std.Json)
+struct PatchArgs {
+    addr: str
+    bytes: str
+}
+
+@derive(std.Json)
+struct BatchArgs {
+    threads: u32 = 4u32
+}
+
+pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    tools.push(mcp.Tool.new("binary_info", "Binary metadata & counts", mcp.Schema.empty_object()))
+    tools.push(mcp.Tool.new("list_sections", "Sections (addr, off, size, RWX)", mcp.Schema.empty_object()))
+    tools.push(mcp.Tool.new("list_imports", "Imported symbols (GOT/PLT)", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"filter\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}")?))
+    tools.push(mcp.Tool.new("list_exports", "Exported symbols", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"filter\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}")?))
+    tools.push(mcp.Tool.new("list_functions", "Discovered functions", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"filter\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}")?))
+    tools.push(mcp.Tool.new("decompile_function", "Decompile sym/0xADDR to C", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}")?))
+    tools.push(mcp.Tool.new("disassemble", "Disassemble sym/0xADDR", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}")?))
+    tools.push(mcp.Tool.new("get_ir", "SSA/IR (raw=true unopt)", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"raw\":{\"type\":\"boolean\"}},\"required\":[\"target\"]}")?))
+    tools.push(mcp.Tool.new("get_cfg", "CFG blocks, doms, edges", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}")?))
+    tools.push(mcp.Tool.new("get_xrefs", "Xrefs to/from target", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}")?))
+    tools.push(mcp.Tool.new("get_callgraph", "Callgraph edges", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"filter\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}")?))
+    tools.push(mcp.Tool.new("get_strings", "Printable ASCII strings", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"min_len\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}}}")?))
+    tools.push(mcp.Tool.new("read_bytes", "Read raw bytes (hex/ASCII)", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"len\":{\"type\":\"integer\"}},\"required\":[\"addr\"]}")?))
+    tools.push(mcp.Tool.new("search_bytes", "AOB hex scan (?? wildcard)", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"pattern\"]}")?))
+    tools.push(mcp.Tool.new("find_constants", "Find LE u32/u64 constant", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"value\"]}")?))
+    tools.push(mcp.Tool.new("rename_symbol", "Rename addr in overlay", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"addr\",\"name\"]}")?))
+    tools.push(mcp.Tool.new("set_comment", "Comment addr in overlay", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"comment\":{\"type\":\"string\"}},\"required\":[\"addr\",\"comment\"]}")?))
+    tools.push(mcp.Tool.new("set_signature", "Set C sig in overlay", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"signature\":{\"type\":\"string\"}},\"required\":[\"addr\",\"signature\"]}")?))
+    tools.push(mcp.Tool.new("define_struct", "Define C struct (f:t:off)", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"fields\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"}},\"required\":[\"name\"]}")?))
+    tools.push(mcp.Tool.new("export_overlay", "Export overlay JSON", mcp.Schema.empty_object()))
+    tools.push(mcp.Tool.new("batch_decompile", "Parallel batch decompile", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"threads\":{\"type\":\"integer\"}}}")?))
+    tools.push(mcp.Tool.new("get_dwarf_types", "DWARF v4/v5 types & sigs", mcp.Schema.empty_object()))
+    tools.push(mcp.Tool.new("apply_patch", "Hex byte patch in overlay", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"bytes\":{\"type\":\"string\"}},\"required\":[\"addr\",\"bytes\"]}")?))
+    tools.push(mcp.Tool.new("undo_overlay", "Undo last overlay edit", mcp.Schema.empty_object()))
+    tools.push(mcp.Tool.new("get_rtti_vtables", "Itanium RTTI & vtables", mcp.Schema.empty_object()))
+    let resources: Vec<mcp.Resource> = [
+        mcp.Resource { uri: "binary://info", name: "binary_info", description: .Some("Metadata & BLAKE3"), mime_type: .Some("application/json") },
+        mcp.Resource { uri: "binary://functions", name: "functions", description: .Some("Function list"), mime_type: .Some("application/json") },
+        mcp.Resource { uri: "binary://types", name: "dwarf_types", description: .Some("DWARF types & sigs"), mime_type: .Some("application/json") },
+        mcp.Resource { uri: "binary://overlay", name: "overlay", description: .Some("Overlay edits & patches"), mime_type: .Some("application/json") },
+    ]
+    mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: move tools,
+        resources: mcp.Resource.Source.Static { items: move resources },
+    })?
+}
+
+fn format_info_json(bin: LoadedBinary) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"path\":")
+    b.push_str(std.json.encode<str>(bin.path))
+    b.push_str(",\"format\":")
+    b.push_str(std.json.encode<str>(bin.format))
+    b.push_str(",\"arch\":")
+    b.push_str(std.json.encode<str>(bin.arch_name))
+    b.push_str(",\"entry\":\"")
+    b.push_str(hex_u64(bin.entry_vaddr))
+    b.push_str("\",\"size_bytes\":")
+    b.push_u64(bin.bytes.len())
+    b.push_str(",\"sections\":")
+    b.push_u64(bin.sections.len())
+    b.push_str(",\"symbols\":")
+    b.push_u64(bin.sym_descs.len())
+    b.push_str(",\"imports\":")
+    b.push_u64(bin.imports.len())
+    b.push_str(",\"exports\":")
+    b.push_u64(bin.exports.len())
+    b.push_str(",\"eh_funcs\":")
+    b.push_u64(bin.eh_count)
+    b.push_str(",\"has_dwarf_line\":")
+    b.push_str(if bin.debug_line_size > 0u64 { "true" } else { "false" })
+    b.push_str(",\"has_dwarf_types\":")
+    b.push_str(if bin.debug_info_size > 0u64 && bin.debug_abbrev_size > 0u64 { "true" } else { "false" })
+    b.push_str(",\"blake3\":")
+    b.push_str(std.json.encode<str>(bin.blake3_hex))
+    b.push_str(",\"functions\":")
+    b.push_u64(bin.funcs.len())
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{}" }
+}
+
+fn format_flags_rwx(flags: u32) -> str {
+    let r = if (flags & 1u32) != 0u32 { "R" } else { "-" }
+    let w = if (flags & 2u32) != 0u32 { "W" } else { "-" }
+    let x = if (flags & 4u32) != 0u32 { "X" } else { "-" }
+    "${r}${w}${x}"
+}
+
+fn format_sections_json(bin: LoadedBinary) -> str {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{\"sections\":[")
+    let i: u64 = 0u64
+    while i < bin.sections.len() {
+        let s = bin.sections[i]
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str("{\"name\":")
+        b.push_str(std.json.encode<str>(s.name))
+        b.push_str(",\"vaddr\":\"")
+        b.push_str(hex_u64(s.vaddr))
+        b.push_str("\",\"file_off\":\"")
+        b.push_str(hex_u64(s.file_off))
+        b.push_str("\",\"size\":")
+        b.push_u64(s.size)
+        b.push_str(",\"flags\":\"")
+        b.push_str(format_flags_rwx(s.flags))
+        b.push_str("\"}")
+        i = i + 1u64
+    }
+    b.push_str("]}")
+    try { b.to_str()? } catch { _ => "{\"sections\":[]}" }
+}
+
+fn format_imports_json(bin: LoadedBinary, filter: str, limit: u64) -> str {
+    let needle = std.text.ascii_lower_str(filter)
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{\"imports\":[")
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bin.imports.len() && count < limit {
+        let imp = bin.imports[i]
+        if needle.is_empty() || std.text.ascii_lower_str(imp.name).contains(needle) {
+            if count > 0u64 { b.push_byte(44u8) }
+            b.push_str("{\"name\":")
+            b.push_str(std.json.encode<str>(imp.name))
+            b.push_str(",\"got\":\"")
+            b.push_str(hex_u64(imp.got_addr))
+            b.push_str("\",\"plt\":\"")
+            b.push_str(hex_u64(imp.plt_addr))
+            b.push_str("\"}")
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    b.push_str("],\"total\":")
+    b.push_u64(bin.imports.len())
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{\"imports\":[]}" }
+}
+
+fn format_exports_json(bin: LoadedBinary, filter: str, limit: u64) -> str needs { BdNative } {
+    let needle = std.text.ascii_lower_str(filter)
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{\"exports\":[")
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bin.exports.len() && count < limit {
+        let ex = bin.exports[i]
+        if needle.is_empty() || std.text.ascii_lower_str(ex.name).contains(needle) {
+            if count > 0u64 { b.push_byte(44u8) }
+            let dm = demangle_name(ex.name)
+            b.push_str("{\"name\":")
+            b.push_str(std.json.encode<str>(ex.name))
+            b.push_str(",\"demangled\":")
+            b.push_str(std.json.encode<str>(dm))
+            b.push_str(",\"addr\":\"")
+            b.push_str(hex_u64(ex.addr))
+            b.push_str("\",\"size\":")
+            b.push_u64(ex.size)
+            b.push_byte(125u8)
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    b.push_str("],\"total\":")
+    b.push_u64(bin.exports.len())
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{\"exports\":[]}" }
+}
+
+fn format_funcs_json(bin: LoadedBinary, overlay: OverlayStore, filter: str, limit: u64) -> str needs { BdNative } {
+    let has_filter = !filter.is_empty()
+    let needle = if has_filter { std.text.ascii_lower_str(filter) } else { "" }
+    let has_ov = !overlay.entries.is_empty()
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("{\"functions\":[")
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bin.funcs.len() && count < limit {
+        let f = bin.funcs[i]
+        let display_name = if f.name.is_empty() { "sub_${hex_u64(f.addr)}" } else { f.name.clone() }
+        if has_ov {
+            let oi: u64 = 0u64
+            while oi < overlay.entries.len() {
+                if overlay.entries[oi].addr == f.addr && !overlay.entries[oi].name.is_empty() {
+                    display_name = overlay.entries[oi].name.clone()
+                }
+                oi = oi + 1u64
+            }
+        }
+        let is_mangled = display_name.starts_with("_Z")
+        let dm = if is_mangled { demangle_name(display_name) } else { "" }
+        let keep = !has_filter ||
+            std.text.ascii_lower_str(display_name).contains(needle) ||
+            (is_mangled && std.text.ascii_lower_str(dm).contains(needle)) ||
+            hex_u64(f.addr).contains(needle)
+        if keep {
+            if count > 0u64 { b.push_byte(44u8) }
+            b.push_str("{\"addr\":\"")
+            b.push_str(hex_u64(f.addr))
+            b.push_str("\",\"size\":")
+            b.push_u64(f.size)
+            b.push_str(",\"name\":")
+            b.push_str(std.json.encode<str>(display_name))
+            if is_mangled && dm != display_name {
+                b.push_str(",\"demangled\":")
+                b.push_str(std.json.encode<str>(dm))
+            }
+            b.push_str(",\"sym\":")
+            b.push_str(if f.from_sym { "true" } else { "false" })
+            b.push_byte(125u8)
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    b.push_str("],\"total\":")
+    b.push_u64(bin.funcs.len())
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{\"functions\":[]}" }
+}
+
+fn format_strings_json(bin: LoadedBinary, min_len: u32, limit: u64) -> str needs { BdNative } {
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("{\"strings\":[")
+    let total_emitted: u64 = 0u64
+    let bview: [u8] = bin.bytes
+    let si: u64 = 0u64
+    while si < bin.sections.len() && total_emitted < limit {
+        let s = bin.sections[si]
+        let is_str_sec = (s.flags & 4u32) == 0u32 && (s.name == ".rodata" || s.name == ".data.rel.ro" || s.name == ".data" || s.name == ".dynstr")
+        if is_str_sec && s.size > 0u64 && s.file_off <= bview.len() && s.size <= bview.len() - s.file_off {
+            let rem = limit - total_emitted
+            let cap: u64 = if rem > 4096u64 { 4096u64 } else { rem }
+            let addrs = Vec.filled<u64>(cap, 0u64)
+            let lens = Vec.filled<u32>(cap, 0u32)
+            let n = BdNative.scan_strings(bview[s.file_off..(s.file_off + s.size)], s.vaddr, min_len, mut addrs, mut lens)
+            let i: u64 = 0u64
+            while i < n && total_emitted < limit {
+                if total_emitted > 0u64 { b.push_byte(44u8) }
+                let off = s.file_off + (addrs[i] - s.vaddr)
+                let slen = lens[i].to_u64()
+                let txt = if off <= bview.len() && slen <= bview.len() - off {
+                    try { std.text.from_utf8_slice(bview[off..(off + slen)])? } catch { _ => "" }
+                } else { "" }
+                b.push_str("{\"addr\":\"")
+                b.push_str(hex_u64(addrs[i]))
+                b.push_str("\",\"len\":")
+                b.push_u64(slen)
+                b.push_str(",\"section\":")
+                b.push_str(std.json.encode<str>(s.name))
+                b.push_str(",\"text\":")
+                b.push_str(std.json.encode<str>(txt))
+                b.push_byte(125u8)
+                total_emitted = total_emitted + 1u64
+                i = i + 1u64
+            }
+        }
+        si = si + 1u64
+    }
+    b.push_str("]}")
+    try { b.to_str()? } catch { _ => "{\"strings\":[]}" }
+}
+
+fn xref_kind_name(k: u32) -> str {
+    if k == 0u32 { "call" }
+    else if k == 1u32 { "jmp" }
+    else if k == 3u32 { "got_call" }
+    else { "data" }
+}
+
+fn format_xrefs_json(bin: LoadedBinary, overlay: OverlayStore, target_addr: u64) -> str needs { BdNative } {
+    let (xrefs, n_xrefs) = collect_xrefs_raw(bin)
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{\"target\":\"")
+    b.push_str(hex_u64(target_addr))
+    b.push_str("\",\"to\":[")
+    let n_to: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n_xrefs && n_to < 512u64 {
+        let xr = xrefs[i]
+        if xr.to_vaddr == target_addr {
+            if n_to > 0u64 { b.push_byte(44u8) }
+            let fn_a = containing_func_addr(bin, xr.from_vaddr)
+            let fn_n = if fn_a != 0u64 { lookup_func_name(bin, overlay, fn_a) } else { "" }
+            b.push_str("{\"from\":\"")
+            b.push_str(hex_u64(xr.from_vaddr))
+            b.push_str("\",\"kind\":\"")
+            b.push_str(xref_kind_name(xr.kind))
+            b.push_str("\",\"func\":")
+            b.push_str(std.json.encode<str>(fn_n))
+            b.push_byte(125u8)
+            n_to = n_to + 1u64
+        }
+        i = i + 1u64
+    }
+    b.push_str("],\"from\":[")
+    let target_fn = containing_func_addr(bin, target_addr)
+    let n_fr: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n_xrefs && n_fr < 512u64 {
+        let xr = xrefs[j]
+        let owner = containing_func_addr(bin, xr.from_vaddr)
+        if xr.from_vaddr == target_addr || (target_fn != 0u64 && owner == target_fn) {
+            if n_fr > 0u64 { b.push_byte(44u8) }
+            let tname = lookup_func_name(bin, overlay, xr.to_vaddr)
+            b.push_str("{\"from\":\"")
+            b.push_str(hex_u64(xr.from_vaddr))
+            b.push_str("\",\"to\":\"")
+            b.push_str(hex_u64(xr.to_vaddr))
+            b.push_str("\",\"kind\":\"")
+            b.push_str(xref_kind_name(xr.kind))
+            b.push_str("\",\"target_name\":")
+            b.push_str(std.json.encode<str>(tname))
+            b.push_byte(125u8)
+            n_fr = n_fr + 1u64
+        }
+        j = j + 1u64
+    }
+    b.push_str("]}")
+    try { b.to_str()? } catch { _ => "{\"to\":[],\"from\":[]}" }
+}
+
+fn format_callgraph_json(bin: LoadedBinary, overlay: OverlayStore, filter: str, limit: u64) -> str needs { BdNative } {
+    let has_filter = !filter.is_empty()
+    let max_scan: u64 = if has_filter { 65536u64 } else { limit }
+    let (xrefs, n_xrefs) = collect_callgraph_raw(bin, max_scan)
+    let needle = if has_filter { std.text.ascii_lower_str(filter) } else { "" }
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("{\"edges\":[")
+    let count: u64 = 0u64
+    let last_ca: u64 = 0u64
+    let last_caller = ""
+    let last_valid = false
+    let i: u64 = 0u64
+    while i < n_xrefs && count < limit {
+        let xr = xrefs[i]
+        if xr.kind == 0u32 || xr.kind == 3u32 {
+            let ca = containing_func_addr(bin, xr.from_vaddr)
+            let caller = if ca != 0u64 && last_valid && ca == last_ca {
+                last_caller.clone()
+            } else if ca != 0u64 {
+                let cn = lookup_func_name(bin, overlay, ca)
+                last_ca = ca
+                last_caller = cn.clone()
+                last_valid = true
+                cn
+            } else {
+                hex_u64(xr.from_vaddr)
+            }
+            let callee = lookup_func_name(bin, overlay, xr.to_vaddr)
+            if !has_filter ||
+               std.text.ascii_lower_str(caller).contains(needle) ||
+               std.text.ascii_lower_str(callee).contains(needle) {
+                if count > 0u64 { b.push_byte(44u8) }
+                b.push_str("{\"caller\":")
+                b.push_str(std.json.encode<str>(caller))
+                b.push_str(",\"callee\":")
+                b.push_str(std.json.encode<str>(callee))
+                b.push_str(",\"site\":\"")
+                b.push_str(hex_u64(xr.from_vaddr))
+                b.push_str("\",\"target\":\"")
+                b.push_str(hex_u64(xr.to_vaddr))
+                b.push_str("\"}")
+                count = count + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    b.push_str("]}")
+    try { b.to_str()? } catch { _ => "{\"edges\":[]}" }
+}
+
+fn format_bytes_json(bin: LoadedBinary, addr: u64, len: u64) -> str {
+    let take = if len == 0u64 { 64u64 } else if len > 4096u64 { 4096u64 } else { len }
+    let data = read_vaddr_bytes(bin, addr, take)
+    let hb = std.bytes.Bytes.with_capacity(data.len() * 3u64 + 4u64)
+    let ab = std.bytes.Bytes.with_capacity(data.len() + 4u64)
+    let i: u64 = 0u64
+    while i < data.len() {
+        if i > 0u64 { hb.push_byte(32u8) }
+        hb.push_str(hex_byte(data[i]))
+        let c = data[i]
+        ab.push_byte(if c >= 32u8 && c <= 126u8 { c } else { 46u8 })
+        i = i + 1u64
+    }
+    let hex_s = try { hb.to_str()? } catch { _ => "" }
+    let asc_s = try { ab.to_str()? } catch { _ => "" }
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"addr\":\"")
+    b.push_str(hex_u64(addr))
+    b.push_str("\",\"len\":")
+    b.push_u64(data.len())
+    b.push_str(",\"hex\":")
+    b.push_str(std.json.encode<str>(hex_s))
+    b.push_str(",\"ascii\":")
+    b.push_str(std.json.encode<str>(asc_s))
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { _ => "{\"len\":0}" }
+}
+
+fn format_hits_json(hits: Vec<u64>, label: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("{\"query\":")
+    b.push_str(std.json.encode<str>(label))
+    b.push_str(",\"matches\":[")
+    let i: u64 = 0u64
+    while i < hits.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_byte(34u8)
+        b.push_str(hex_u64(hits[i]))
+        b.push_byte(34u8)
+        i = i + 1u64
+    }
+    b.push_str("],\"count\":")
+    b.push_u64(hits.len())
+    b.push_byte(125u8)
+    try { b.to_str()? } catch { _ => "{\"matches\":[],\"count\":0}" }
+}
+
+pub fn handle_tool_call(
+    ctx_h: u64,
+    bin: LoadedBinary,
+    mut overlay: OverlayStore,
+    overlay_path: str,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, BdNative } {
+    if call.name == "binary_info" {
+        return mcp.Tool.Result.text(format_info_json(bin))
+    }
+    if call.name == "list_sections" {
+        return mcp.Tool.Result.text(format_sections_json(bin))
+    }
+    if call.name == "list_imports" {
+        let args = try { call.decode<ListArgs>()? } catch { _ => ListArgs {} }
+        return mcp.Tool.Result.text(format_imports_json(bin, args.filter, args.limit))
+    }
+    if call.name == "list_exports" {
+        let args = try { call.decode<ListArgs>()? } catch { _ => ListArgs {} }
+        return mcp.Tool.Result.text(format_exports_json(bin, args.filter, args.limit))
+    }
+    if call.name == "list_functions" {
+        let args = try { call.decode<ListArgs>()? } catch { _ => ListArgs {} }
+        return mcp.Tool.Result.text(format_funcs_json(bin, overlay, args.filter, args.limit))
+    }
+    if call.name == "get_strings" {
+        let args = try { call.decode<StringsArgs>()? } catch { _ => StringsArgs {} }
+        return mcp.Tool.Result.text(format_strings_json(bin, args.min_len, args.limit))
+    }
+    if call.name == "get_xrefs" {
+        let args = try { call.decode<TargetArg>()? } catch { _ => return mcp.Tool.Result.error("missing target") }
+        let .Some((addr, _end)) = resolve_target(bin, overlay, args.target) else {
+            return mcp.Tool.Result.error("target not found: ${args.target}")
+        }
+        return mcp.Tool.Result.text(format_xrefs_json(bin, overlay, addr))
+    }
+    if call.name == "get_callgraph" {
+        let args = try { call.decode<ListArgs>()? } catch { _ => ListArgs {} }
+        return mcp.Tool.Result.text(format_callgraph_json(bin, overlay, args.filter, args.limit))
+    }
+    if call.name == "read_bytes" {
+        let args = try { call.decode<ReadBytesArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid read_bytes arguments") }
+        let .Some(addr) = parse_addr_u64(args.addr) else { return mcp.Tool.Result.error("invalid hex address") }
+        return mcp.Tool.Result.text(format_bytes_json(bin, addr, args.len))
+    }
+    if call.name == "search_bytes" {
+        let args = try { call.decode<SearchBytesArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid search_bytes arguments") }
+        let (pat, mask) = parse_aob_pattern(args.pattern)
+        if pat.is_empty() { return mcp.Tool.Result.error("empty byte pattern") }
+        let hits = search_binary_bytes(bin, pat, mask, args.limit)
+        return mcp.Tool.Result.text(format_hits_json(hits, args.pattern))
+    }
+    if call.name == "find_constants" {
+        let args = try { call.decode<ConstArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid find_constants arguments") }
+        let .Some(val) = parse_addr_u64(args.value) else { return mcp.Tool.Result.error("invalid constant value") }
+        let hits = find_constant_refs(bin, val, args.width, args.limit)
+        return mcp.Tool.Result.text(format_hits_json(hits, args.value))
+    }
+    if call.name == "export_overlay" {
+        return mcp.Tool.Result.text(overlay_to_json(overlay))
+    }
+    if call.name == "get_dwarf_types" {
+        return mcp.Tool.Result.text(extract_dwarf_types_json(bin))
+    }
+    if call.name == "get_rtti_vtables" {
+        return mcp.Tool.Result.text(extract_rtti_vtables_json(bin))
+    }
+    if call.name == "apply_patch" {
+        let args = try { call.decode<PatchArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid apply_patch arguments") }
+        let .Some(addr) = parse_addr_u64(args.addr) else { return mcp.Tool.Result.error("invalid hex address") }
+        overlay_add_patch(mut overlay, addr, args.bytes)
+        if !overlay_path.is_empty() {
+            try { overlay_save(overlay, overlay_path)? } catch { _ => {} }
+        }
+        return mcp.Tool.Result.text("{\"ok\":true,\"addr\":\"${hex_u64(addr)}\",\"patches\":${std.text.show(overlay.patches.len())}}")
+    }
+    if call.name == "undo_overlay" {
+        let ok = overlay_undo(mut overlay)
+        if !overlay_path.is_empty() {
+            try { overlay_save(overlay, overlay_path)? } catch { _ => {} }
+        }
+        return mcp.Tool.Result.text("{\"ok\":${if ok { "true" } else { "false" }}}")
+    }
+    if call.name == "batch_decompile" {
+        let args = try { call.decode<BatchArgs>()? } catch { _ => BatchArgs {} }
+        let entries: Vec<u64> = []
+        let ends: Vec<u64> = []
+        let i: u64 = 0u64
+        while i < bin.funcs.len() {
+            let f = bin.funcs[i]
+            entries.push(f.addr)
+            ends.push(if f.size > 0u64 { f.addr + f.size } else { 0u64 })
+            i = i + 1u64
+        }
+        let stats = empty_batch_stats()
+        let empty_out: Vec<u8> = []
+        let _rc = BdNative.batch_desc(
+            bin.bytes, bin.str_blob.view_of(), bin.arch, bin.cc,
+            args.threads, bin.seg_descs, bin.sym_descs, entries, ends,
+            empty_out.view_of(), mut stats,
+        )
+        return mcp.Tool.Result.text("{\"funcs_ok\":${std.text.show(stats.funcs_ok)},\"funcs_err\":${std.text.show(stats.funcs_err)},\"insts\":${std.text.show(stats.total_insts)},\"bbs\":${std.text.show(stats.total_bbs)},\"ops_raw\":${std.text.show(stats.total_ops_raw)},\"ops_live\":${std.text.show(stats.total_ops_live)},\"code_bytes\":${std.text.show(stats.total_code_bytes)},\"out_bytes\":${std.text.show(stats.total_out_bytes)},\"wall_ns\":${std.text.show(stats.wall_ns)},\"threads\":${std.text.show(args.threads.to_u64())}}")
+    }
+    if call.name == "rename_symbol" {
+        let args = try { call.decode<RenameArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid rename_symbol arguments") }
+        let .Some(addr) = parse_addr_u64(args.addr) else { return mcp.Tool.Result.error("invalid hex address") }
+        overlay_upsert(mut overlay, addr, args.name, "", "")
+        if !overlay_path.is_empty() {
+            try { overlay_save(overlay, overlay_path)? } catch { _ => {} }
+        }
+        return mcp.Tool.Result.text("{\"ok\":true,\"addr\":\"${hex_u64(addr)}\"}")
+    }
+    if call.name == "set_comment" {
+        let args = try { call.decode<CommentArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid set_comment arguments") }
+        let .Some(addr) = parse_addr_u64(args.addr) else { return mcp.Tool.Result.error("invalid hex address") }
+        overlay_upsert(mut overlay, addr, "", args.comment, "")
+        if !overlay_path.is_empty() {
+            try { overlay_save(overlay, overlay_path)? } catch { _ => {} }
+        }
+        return mcp.Tool.Result.text("{\"ok\":true,\"addr\":\"${hex_u64(addr)}\"}")
+    }
+    if call.name == "set_signature" {
+        let args = try { call.decode<SigArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid set_signature arguments") }
+        let .Some(addr) = parse_addr_u64(args.addr) else { return mcp.Tool.Result.error("invalid hex address") }
+        overlay_upsert(mut overlay, addr, "", "", args.signature)
+        if !overlay_path.is_empty() {
+            try { overlay_save(overlay, overlay_path)? } catch { _ => {} }
+        }
+        return mcp.Tool.Result.text("{\"ok\":true,\"addr\":\"${hex_u64(addr)}\"}")
+    }
+    if call.name == "define_struct" {
+        let args = try { call.decode<StructArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid define_struct arguments") }
+        overlay_define_struct(mut overlay, args.name, args.size, args.fields)
+        if !overlay_path.is_empty() {
+            try { overlay_save(overlay, overlay_path)? } catch { _ => {} }
+        }
+        return mcp.Tool.Result.text("{\"ok\":true,\"struct\":${std.json.encode<str>(args.name)}}")
+    }
+    if call.name == "decompile_function" || call.name == "disassemble" || call.name == "get_ir" || call.name == "get_cfg" {
+        let args = try { call.decode<TargetArg>()? } catch { _ => return mcp.Tool.Result.error("missing target") }
+        let .Some((addr, end_addr)) = resolve_target(bin, overlay, args.target) else {
+            return mcp.Tool.Result.error("target not found: ${args.target}")
+        }
+        let mode = if call.name == "decompile_function" { MODE_C_JSON }
+            else if call.name == "disassemble" { MODE_DISASM_JSON }
+            else if call.name == "get_cfg" { MODE_CFG_JSON }
+            else if args.raw { MODE_IR_RAW }
+            else { MODE_IR_JSON }
+        let (rc, text, _st) = run_engine(ctx_h, bin, overlay, addr, end_addr, mode)
+        if rc != 0i32 {
+            return mcp.Tool.Result.error("decompiler error code ${std.text.show(rc)}")
+        }
+        return mcp.Tool.Result.text(text)
+    }
+    mcp.Tool.Result.error("unknown tool: ${call.name}")
+}
+
+pub fn handle_resource_read(bin: LoadedBinary, overlay: OverlayStore, uri: str) -> Vec<mcp.Resource.Contents> needs { BdNative } {
+    let text = if uri == "binary://info" { format_info_json(bin) }
+        else if uri == "binary://functions" { format_funcs_json(bin, overlay, "", 500u64) }
+        else if uri == "binary://types" { extract_dwarf_types_json(bin) }
+        else if uri == "binary://overlay" { overlay_to_json(overlay) }
+        else { return [] }
+    [mcp.Resource.Contents.Text { uri: uri.clone(), mime_type: .Some("application/json"), text: text }]
+}
+
+pub fn serve_mcp_stdio(
+    ctx_h: u64,
+    bin: LoadedBinary,
+    mut overlay: OverlayStore,
+    overlay_path: str,
+) needs { std.sys.Stdio, std.sys.Fs, BdNative } {
+    let catalog = try { build_catalog()? } catch { _ => {
+        std.sys.Stdio.eprintln("blooddec: failed to build MCP catalog")
+        return
+    }}
+    let cfg = mcp.Session.Config.new("blooddec", "0.4.0")
+    let session = try { mcp.Session.new(move cfg, move catalog)? } catch { _ => {
+        std.sys.Stdio.eprintln("blooddec: failed to start MCP session")
+        return
+    }}
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let ev_opt = try { runner.next(mut session)? } catch { _ => break }
+        match ev_opt {
+            .None => break
+            .Some(ev) => {
+                match ev {
+                    .CallTool { call } => {
+                        let res = handle_tool_call(ctx_h, bin, mut overlay, overlay_path, call)
+                        let _st = session.reply_tool(call.id, move res)
+                        let _fl = try { runner.flush(mut session)? } catch { _ => false }
+                    }
+                    .ReadResource { request } => {
+                        let contents = handle_resource_read(bin, overlay, request.uri)
+                        if contents.is_empty() {
+                            let _ = session.reply_error(request.id, mcp.resource_not_found(request.uri))
+                        } else {
+                            let _ = try { session.reply_resource_contents(request.id, move contents)? } catch { _ => mcp.ReplyStatus.Unknown }
+                        }
+                        let _fl = try { runner.flush(mut session)? } catch { _ => false }
+                    }
+                    _ => {
+                        let _fl = try { runner.flush(mut session)? } catch { _ => false }
+                    }
+                }
+            }
+        }
+    }
+}

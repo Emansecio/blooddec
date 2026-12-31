@@ -1,0 +1,1778 @@
+namespace blooddec
+
+pub const EM_RISCV_VAL: u16 = 243u16
+pub const SHT_RELA_VAL: u32 = 4u32
+
+pub struct SectionInfo {
+    pub name: str
+    pub vaddr: u64
+    pub file_off: u64
+    pub size: u64
+    pub flags: u32
+}
+
+pub struct ImportInfo {
+    pub name: str
+    pub got_addr: u64
+    pub plt_addr: u64
+}
+
+pub struct ExportInfo {
+    pub name: str
+    pub addr: u64
+    pub size: u64
+}
+
+pub struct FuncInfo {
+    pub addr: u64
+    pub size: u64
+    pub name: str
+    pub from_sym: bool
+}
+
+pub struct LoadedBinary {
+    pub path: str
+    pub format: str
+    pub arch_name: str
+    pub arch: u32
+    pub cc: u32
+    pub entry_vaddr: u64
+    pub bytes: Vec<u8>
+    pub sections: Vec<SectionInfo>
+    pub imports: Vec<ImportInfo>
+    pub exports: Vec<ExportInfo>
+    pub seg_descs: Vec<BdSegDesc>
+    pub sym_descs: Vec<BdSymDesc>
+    pub str_blob: std.bytes.Bytes
+    pub funcs: Vec<FuncInfo>
+    pub text_off: u64
+    pub text_vaddr: u64
+    pub text_size: u64
+    pub rodata_off: u64
+    pub rodata_vaddr: u64
+    pub rodata_size: u64
+    pub eh_off: u64
+    pub eh_vaddr: u64
+    pub eh_size: u64
+    pub debug_line_off: u64
+    pub debug_line_size: u64
+    pub debug_line_str_off: u64
+    pub debug_line_str_size: u64
+    pub debug_info_off: u64
+    pub debug_info_size: u64
+    pub debug_abbrev_off: u64
+    pub debug_abbrev_size: u64
+    pub debug_str_off: u64
+    pub debug_str_size: u64
+    pub blake3_hex: str
+    pub eh_count: u64
+}
+
+pub fn compute_blake3_hex(data: [u8]) -> str {
+    let digest = std.hash.blake3(data)
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        b.push_str(hex_byte(digest[i]))
+        i = i + 1u64
+    }
+    try { b.to_str()? } catch { _ => "" }
+}
+
+pub fn hex_u64(v: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    b.push_str("0x")
+    if v == 0u64 {
+        b.push_byte(48u8)
+        return try { b.to_str()? } catch { _ => "0x0" }
+    }
+    let digits: Vec<u8> = []
+    let x = v
+    while x > 0u64 {
+        let d = (x & 15u64).to_u8()
+        if d < 10u8 { digits.push(48u8 + d) } else { digits.push(87u8 + d) }
+        x = x >> 4u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        b.push_byte(digits[i])
+    }
+    try { b.to_str()? } catch { _ => "0x0" }
+}
+
+pub fn hex_byte(v: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    let hi = (v >> 4u8) & 15u8
+    let lo = v & 15u8
+    b.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+    b.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+    try { b.to_str()? } catch { _ => "00" }
+}
+
+pub fn parse_hex_nibble(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    .None
+}
+
+pub fn parse_addr_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    if t.starts_with("0x") || t.starts_with("0X") {
+        let raw: [u8] = t
+        if raw.len() <= 2u64 { return .None }
+        let acc: u64 = 0u64
+        let i: u64 = 2u64
+        while i < raw.len() {
+            let .Some(d) = parse_hex_nibble(raw[i]) else { return .None }
+            acc = (acc << 4u64) | d.to_u64()
+            i = i + 1u64
+        }
+        return .Some(acc)
+    }
+    try { .Some(std.num.parse_u64(t)?) } catch { _ => .None }
+}
+
+pub fn parse_aob_pattern(spec: str) -> (Vec<u8>, Vec<u8>) {
+    let pat: Vec<u8> = []
+    let mask: Vec<u8> = []
+    let parts = spec.trim().split(" ")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let tok = parts[i].trim()
+        if !tok.is_empty() {
+            if tok == "??" || tok == "?" || tok == "**" {
+                pat.push(0u8)
+                mask.push(0u8)
+            } else {
+                let raw: [u8] = tok
+                if raw.len() == 2u64 {
+                    match (parse_hex_nibble(raw[0]), parse_hex_nibble(raw[1])) {
+                        (.Some(hi), .Some(lo)) => {
+                            pat.push((hi << 4u8) | lo)
+                            mask.push(1u8)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    (move pat, move mask)
+}
+
+pub fn demangle_name(name: str) -> str needs { BdNative } {
+    if !name.starts_with("_Z") {
+        return name.clone()
+    }
+    let nb: [u8] = name
+    let out = Vec.filled<u8>(512u64, 0u8)
+    let out_len: u64 = 0u64
+    let rc = BdNative.demangle(nb, mut out, mut out_len)
+    if rc != 0i32 || out_len == 0u64 {
+        return name.clone()
+    }
+    let bv: [u8] = out
+    try { std.text.from_utf8_slice(bv[0u64..out_len])? } catch { _ => name.clone() }
+}
+
+fn read_cstr_slice(bytes: [u8], off: u64) -> str {
+    if off >= bytes.len() { return "" }
+    let end = off
+    let lim = bytes.len()
+    while end < lim && end - off < 512u64 && bytes[end] != 0u8 {
+        end = end + 1u64
+    }
+    if end == off { return "" }
+    try { std.text.from_utf8_slice(bytes[off..end])? } catch { _ => "" }
+}
+
+fn push_sym_name(
+    mut blob: std.bytes.Bytes,
+    mut sym_descs: Vec<BdSymDesc>,
+    vaddr: u64,
+    size: u64,
+    name: str,
+    kind: u8,
+) {
+    if name.is_empty() || vaddr == 0u64 { return }
+    let off = blob.len().to_u32()
+    let nb: [u8] = name
+    blob.push_bytes(nb)
+    sym_descs.push(BdSymDesc {
+        vaddr: vaddr,
+        size: size,
+        name_off: off,
+        name_len: nb.len().to_u32(),
+        kind: kind,
+        flags: 0u8,
+        pad: 0u16,
+    })
+}
+
+fn load_elf_syms(
+    bytes: [u8],
+    file: binfmt.Elf64File,
+    sh_type: u32,
+    mut blob: std.bytes.Bytes,
+    mut sym_descs: Vec<BdSymDesc>,
+    mut funcs: Vec<FuncInfo>,
+    mut exports: Vec<ExportInfo>,
+) {
+    let n_sh = file.shdrs.len()
+    let si: u64 = 0u64
+    while si < n_sh {
+        let sh = file.shdrs[si]
+        if sh.sh_type == sh_type && sh.sh_entsize >= 24u64 && sh.sh_link.to_u64() < n_sh {
+            let str_sh = file.shdrs[sh.sh_link.to_u64()]
+            if sh.sh_offset <= bytes.len() && sh.sh_size <= bytes.len() - sh.sh_offset &&
+               str_sh.sh_offset <= bytes.len() && str_sh.sh_size <= bytes.len() - str_sh.sh_offset {
+                let str_tab = bytes[str_sh.sh_offset..(str_sh.sh_offset + str_sh.sh_size)]
+                let cnt = sh.sh_size / sh.sh_entsize
+                let k: u64 = 0u64
+                while k < cnt {
+                    let eo = sh.sh_offset + k * sh.sh_entsize
+                    if eo + 24u64 > bytes.len() { break }
+                    let st_name = std.bytes.load_u32_le(bytes, eo)
+                    let st_info = bytes[eo + 4u64]
+                    let st_shndx = std.bytes.load_u16_le(bytes, eo + 6u64)
+                    let st_value = std.bytes.load_u64_le(bytes, eo + 8u64)
+                    let st_size = std.bytes.load_u64_le(bytes, eo + 16u64)
+                    let st_type = st_info & 0xFu8
+                    let st_bind = st_info >> 4u8
+                    if st_value != 0u64 && st_shndx != 0u16 && st_name.to_u64() < str_tab.len() {
+                        let nm = read_cstr_slice(str_tab, st_name.to_u64())
+                        if !nm.is_empty() {
+                            let kind: u8 = if st_type == 2u8 { 0u8 } else { 1u8 }
+                            push_sym_name(mut blob, mut sym_descs, st_value, st_size, nm.clone(), kind)
+                            if st_type == 2u8 {
+                                funcs.push(FuncInfo {
+                                    addr: st_value,
+                                    size: st_size,
+                                    name: nm.clone(),
+                                    from_sym: true,
+                                })
+                            }
+                            if sh_type == 11u32 && st_bind >= 1u8 {
+                                exports.push(ExportInfo {
+                                    name: nm,
+                                    addr: st_value,
+                                    size: st_size,
+                                })
+                            }
+                        }
+                    }
+                    k = k + 1u64
+                }
+            }
+        }
+        si = si + 1u64
+    }
+}
+
+fn load_elf_imports(
+    bytes: [u8],
+    file: binfmt.Elf64File,
+    mut blob: std.bytes.Bytes,
+    mut sym_descs: Vec<BdSymDesc>,
+    mut imports: Vec<ImportInfo>,
+) {
+    let n_sh = file.shdrs.len()
+    let si: u64 = 0u64
+    while si < n_sh {
+        let sh = file.shdrs[si]
+        if sh.sh_type == SHT_RELA_VAL && sh.sh_entsize >= 24u64 && sh.sh_link.to_u64() < n_sh {
+            let sym_sh = file.shdrs[sh.sh_link.to_u64()]
+            if sym_sh.sh_entsize >= 24u64 && sym_sh.sh_link.to_u64() < n_sh {
+                let str_sh = file.shdrs[sym_sh.sh_link.to_u64()]
+                if sh.sh_offset <= bytes.len() && sh.sh_size <= bytes.len() - sh.sh_offset &&
+                   sym_sh.sh_offset <= bytes.len() && sym_sh.sh_size <= bytes.len() - sym_sh.sh_offset &&
+                   str_sh.sh_offset <= bytes.len() && str_sh.sh_size <= bytes.len() - str_sh.sh_offset {
+                    let str_tab = bytes[str_sh.sh_offset..(str_sh.sh_offset + str_sh.sh_size)]
+                    let sym_cnt = sym_sh.sh_size / sym_sh.sh_entsize
+                    let rel_cnt = sh.sh_size / sh.sh_entsize
+                    let r: u64 = 0u64
+                    while r < rel_cnt {
+                        let ro = sh.sh_offset + r * sh.sh_entsize
+                        if ro + 24u64 > bytes.len() { break }
+                        let r_offset = std.bytes.load_u64_le(bytes, ro)
+                        let r_info = std.bytes.load_u64_le(bytes, ro + 8u64)
+                        let r_type = (r_info & 0xFFFFFFFFu64).to_u32()
+                        let sym_idx = r_info >> 32u64
+                        // JUMP_SLOT / GLOB_DAT for x86-64 (7/6) and AArch64 (1026/1025)
+                        let is_imp = (r_type == 7u32 || r_type == 6u32 || r_type == 1026u32 || r_type == 1025u32)
+                        if is_imp && r_offset != 0u64 && sym_idx > 0u64 && sym_idx < sym_cnt {
+                            let so = sym_sh.sh_offset + sym_idx * sym_sh.sh_entsize
+                            if so + 24u64 <= bytes.len() {
+                                let st_name = std.bytes.load_u32_le(bytes, so)
+                                if st_name.to_u64() < str_tab.len() {
+                                    let nm = read_cstr_slice(str_tab, st_name.to_u64())
+                                    if !nm.is_empty() {
+                                        imports.push(ImportInfo {
+                                            name: nm.clone(),
+                                            got_addr: r_offset,
+                                            plt_addr: 0u64,
+                                        })
+                                        push_sym_name(mut blob, mut sym_descs, r_offset, 8u64, nm, 2u8)
+                                    }
+                                }
+                            }
+                        }
+                        r = r + 1u64
+                    }
+                }
+            }
+        }
+        si = si + 1u64
+    }
+}
+
+fn sext_i32_to_u64(v: u32) -> u64 {
+    if (v & 0x80000000u32) != 0u32 {
+        0xFFFFFFFF00000000u64 | v.to_u64()
+    } else {
+        v.to_u64()
+    }
+}
+
+fn scan_plt_thunks(
+    bytes: [u8],
+    file: binfmt.Elf64File,
+    mut blob: std.bytes.Bytes,
+    mut sym_descs: Vec<BdSymDesc>,
+    mut imports: Vec<ImportInfo>,
+) {
+    if file.ehdr.e_machine != binfmt.EM_X86_64 || imports.is_empty() { return }
+    let got_map = std.Map.new<u64, u64>()
+    let gi: u64 = 0u64
+    while gi < imports.len() {
+        let ga = imports[gi].got_addr
+        if ga != 0u64 { got_map.insert(ga, gi) }
+        gi = gi + 1u64
+    }
+    let si: u64 = 0u64
+    while si < file.shdrs.len() {
+        let sh = file.shdrs[si]
+        let name = binfmt.section_name(bytes, file, si) ?? ""
+        if (name == ".plt" || name == ".plt.sec" || name == ".plt.got") &&
+           sh.sh_offset <= bytes.len() && sh.sh_size <= bytes.len() - sh.sh_offset && sh.sh_size >= 6u64 {
+            let p: u64 = 0u64
+            let limit = sh.sh_size - 6u64
+            while p <= limit {
+                let fo = sh.sh_offset + p
+                if bytes[fo] == 0xFFu8 && bytes[fo + 1u64] == 0x25u8 {
+                    let disp = std.bytes.load_u32_le(bytes, fo + 2u64)
+                    let jmp_va = sh.sh_addr + p
+                    let got_va = jmp_va + 6u64 + sext_i32_to_u64(disp)
+                    let thunk_va = jmp_va
+                    if p >= 5u64 && bytes[fo - 1u64] == 0xF2u8 &&
+                       bytes[fo - 5u64] == 0xF3u8 && bytes[fo - 4u64] == 0x0Fu8 &&
+                       bytes[fo - 3u64] == 0x1Eu8 && bytes[fo - 2u64] == 0xFAu8 {
+                        thunk_va = jmp_va - 5u64
+                    } else if p >= 4u64 &&
+                       bytes[fo - 4u64] == 0xF3u8 && bytes[fo - 3u64] == 0x0Fu8 &&
+                       bytes[fo - 2u64] == 0x1Eu8 && bytes[fo - 1u64] == 0xFAu8 {
+                        thunk_va = jmp_va - 4u64
+                    }
+                    match got_map.lookup(got_va) {
+                        .Some(ii) => {
+                            imports[ii].plt_addr = thunk_va
+                            let iname = imports[ii].name.clone()
+                            push_sym_name(mut blob, mut sym_descs, thunk_va, 16u64, iname.clone(), 2u8)
+                            if thunk_va != jmp_va {
+                                push_sym_name(mut blob, mut sym_descs, jmp_va, 6u64, iname, 2u8)
+                            }
+                        }
+                        .None => {}
+                    }
+                    p = p + 6u64
+                } else {
+                    p = p + 1u64
+                }
+            }
+        }
+        si = si + 1u64
+    }
+}
+
+fn find_func_index(funcs: [FuncInfo], addr: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < funcs.len() {
+        if funcs[i].addr == addr { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn inside_eh_range(eh: [BdEhFunc], n_eh: u64, addr: u64) -> bool {
+    if n_eh == 0u64 { return false }
+    let lo: u64 = 0u64
+    let hi: u64 = n_eh
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if eh[mid].start <= addr { lo = mid + 1u64 }
+        else { hi = mid }
+    }
+    if lo == 0u64 { return false }
+    let ef = eh[lo - 1u64]
+    addr > ef.start && addr < ef.end
+}
+
+fn load_elf64_image(path: str, move bytes: Vec<u8>, file: binfmt.Elf64File, want_hash: bool) -> LoadedBinary needs { BdNative } {
+    let arch: u32 = if file.ehdr.e_machine == binfmt.EM_AARCH64 { ARCH_AARCH64 }
+        else if file.ehdr.e_machine == EM_RISCV_VAL { ARCH_RV64 }
+        else { ARCH_X86_64 }
+    let arch_name: str = if arch == ARCH_AARCH64 { "aarch64" }
+        else if arch == ARCH_RV64 { "riscv64" }
+        else { "x86-64" }
+    let cc: u32 = if arch == ARCH_AARCH64 { CC_AAPCS64 }
+        else if arch == ARCH_RV64 { CC_RV64 }
+        else { CC_SYSV_AMD64 }
+
+    let sections: Vec<SectionInfo> = []
+    let imports: Vec<ImportInfo> = []
+    let exports: Vec<ExportInfo> = []
+    let seg_descs: Vec<BdSegDesc> = []
+    let sym_descs: Vec<BdSymDesc> = []
+    let str_blob = std.bytes.Bytes.with_capacity(8192u64)
+    let funcs: Vec<FuncInfo> = []
+
+    let text_off: u64 = 0u64
+    let text_vaddr: u64 = 0u64
+    let text_size: u64 = 0u64
+    let rodata_off: u64 = 0u64
+    let rodata_vaddr: u64 = 0u64
+    let rodata_size: u64 = 0u64
+    let eh_off: u64 = 0u64
+    let eh_vaddr: u64 = 0u64
+    let eh_size: u64 = 0u64
+    let debug_line_off: u64 = 0u64
+    let debug_line_size: u64 = 0u64
+    let debug_line_str_off: u64 = 0u64
+    let debug_line_str_size: u64 = 0u64
+    let debug_info_off: u64 = 0u64
+    let debug_info_size: u64 = 0u64
+    let debug_abbrev_off: u64 = 0u64
+    let debug_abbrev_size: u64 = 0u64
+    let debug_str_off: u64 = 0u64
+    let debug_str_size: u64 = 0u64
+
+    let bview: [u8] = bytes
+    let n_sh = file.shdrs.len()
+    let i: u64 = 0u64
+    while i < n_sh {
+        let sh = file.shdrs[i]
+        let name = binfmt.section_name(bview, file, i) ?? ""
+        let flags: u32 = 0u32
+        if (sh.sh_flags & 2u64) != 0u64 { flags = flags | 1u32 }
+        if (sh.sh_flags & 1u64) != 0u64 { flags = flags | 2u32 }
+        if (sh.sh_flags & 4u64) != 0u64 { flags = flags | 4u32 }
+        if sh.sh_type != 8u32 && sh.sh_size > 0u64 && sh.sh_offset <= bview.len() && sh.sh_size <= bview.len() - sh.sh_offset {
+            if name == ".debug_line" {
+                debug_line_off = sh.sh_offset
+                debug_line_size = sh.sh_size
+            } else if name == ".debug_line_str" {
+                debug_line_str_off = sh.sh_offset
+                debug_line_str_size = sh.sh_size
+            } else if name == ".debug_info" {
+                debug_info_off = sh.sh_offset
+                debug_info_size = sh.sh_size
+            } else if name == ".debug_abbrev" {
+                debug_abbrev_off = sh.sh_offset
+                debug_abbrev_size = sh.sh_size
+            } else if name == ".debug_str" {
+                debug_str_off = sh.sh_offset
+                debug_str_size = sh.sh_size
+            }
+            if sh.sh_addr > 0u64 {
+                sections.push(SectionInfo {
+                    name: name.clone(),
+                    vaddr: sh.sh_addr,
+                    file_off: sh.sh_offset,
+                    size: sh.sh_size,
+                    flags: flags,
+                })
+                seg_descs.push(BdSegDesc {
+                    vaddr: sh.sh_addr,
+                    file_off: sh.sh_offset,
+                    size: sh.sh_size,
+                    flags: flags,
+                    pad: 0u32,
+                })
+                if name == ".text" {
+                    text_off = sh.sh_offset
+                    text_vaddr = sh.sh_addr
+                    text_size = sh.sh_size
+                } else if name == ".rodata" {
+                    rodata_off = sh.sh_offset
+                    rodata_vaddr = sh.sh_addr
+                    rodata_size = sh.sh_size
+                } else if name == ".eh_frame" {
+                    eh_off = sh.sh_offset
+                    eh_vaddr = sh.sh_addr
+                    eh_size = sh.sh_size
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    // Fallback to PT_LOAD if binary has stripped section headers
+    if seg_descs.is_empty() {
+        let p: u64 = 0u64
+        while p < file.phdrs.len() {
+            let ph = file.phdrs[p]
+            if ph.p_type == binfmt.PT_LOAD && ph.p_filesz > 0u64 &&
+               ph.p_offset <= bview.len() && ph.p_filesz <= bview.len() - ph.p_offset {
+                let pf: u32 = 0u32
+                if (ph.p_flags & 4u32) != 0u32 { pf = pf | 1u32 }
+                if (ph.p_flags & 2u32) != 0u32 { pf = pf | 2u32 }
+                if (ph.p_flags & 1u32) != 0u32 { pf = pf | 4u32 }
+                seg_descs.push(BdSegDesc {
+                    vaddr: ph.p_vaddr,
+                    file_off: ph.p_offset,
+                    size: ph.p_filesz,
+                    flags: pf,
+                    pad: 0u32,
+                })
+                if (pf & 4u32) != 0u32 && text_size == 0u64 {
+                    text_off = ph.p_offset
+                    text_vaddr = ph.p_vaddr
+                    text_size = ph.p_filesz
+                }
+            }
+            p = p + 1u64
+        }
+    }
+
+    // Symbols, exports, dynamic imports, and PLT/GOT thunk resolution
+    load_elf_syms(bview, file, 2u32, mut str_blob, mut sym_descs, mut funcs, mut exports)
+    load_elf_syms(bview, file, 11u32, mut str_blob, mut sym_descs, mut funcs, mut exports)
+    load_elf_imports(bview, file, mut str_blob, mut sym_descs, mut imports)
+    scan_plt_thunks(bview, file, mut str_blob, mut sym_descs, mut imports)
+
+    // Ensure entry point is indexed
+    if file.ehdr.e_entry != 0u64 && find_func_index(funcs, file.ehdr.e_entry).is_none() {
+        funcs.push(FuncInfo {
+            addr: file.ehdr.e_entry,
+            size: 0u64,
+            name: "_start",
+            from_sym: false,
+        })
+    }
+
+    // Parse .eh_frame CFI FDEs for exact stripped function bounds (O(1) Map lookup!)
+    let eh_count: u64 = 0u64
+    let eh_out: Vec<BdEhFunc> = []
+    let n_eh: u64 = 0u64
+    let known = std.Map.new<u64, u64>()
+    let fi0: u64 = 0u64
+    while fi0 < funcs.len() {
+        if !known.contains(funcs[fi0].addr) {
+            known.insert(funcs[fi0].addr, fi0)
+        }
+        fi0 = fi0 + 1u64
+    }
+    if eh_size > 0u64 && eh_off <= bview.len() && eh_size <= bview.len() - eh_off {
+        let est_eh = eh_size / 16u64 + 16u64
+        let eh_cap: u64 = if est_eh > 32768u64 { 32768u64 } else if est_eh < 64u64 { 64u64 } else { est_eh }
+        eh_out = Vec.filled<BdEhFunc>(eh_cap, BdEhFunc { start: 0u64, end: 0u64 })
+        n_eh = BdNative.parse_eh_frame(bview[eh_off..(eh_off + eh_size)], eh_vaddr, mut eh_out)
+        eh_count = n_eh
+        let ei: u64 = 0u64
+        while ei < n_eh {
+            let ef = eh_out[ei]
+            let fsz = if ef.end > ef.start { ef.end - ef.start } else { 0u64 }
+            match known.lookup(ef.start) {
+                .None => {
+                    let idx = funcs.len()
+                    known.insert(ef.start, idx)
+                    funcs.push(FuncInfo {
+                        addr: ef.start,
+                        size: fsz,
+                        name: "",
+                        from_sym: false,
+                    })
+                }
+                .Some(idx) => {
+                    if fsz > 0u64 && funcs[idx].size == 0u64 {
+                        funcs[idx].size = fsz
+                    }
+                }
+            }
+            ei = ei + 1u64
+        }
+    }
+
+    // Fast native discovery scan over .text to catch functions missing from .eh_frame
+    if text_size > 0u64 && text_off <= bview.len() && text_size <= bview.len() - text_off {
+        let est_d = text_size / 16u64 + 32u64
+        let disc_cap: u64 = if est_d > 16384u64 { 16384u64 } else if est_d < 64u64 { 64u64 } else { est_d }
+        let disc = Vec.filled<u64>(disc_cap, 0u64)
+        let n_found = BdNative.discover_funcs(arch, bview[text_off..(text_off + text_size)], text_vaddr, mut disc)
+        let di: u64 = 0u64
+        while di < n_found {
+            let a = disc[di]
+            if !known.contains(a) && !inside_eh_range(eh_out, n_eh, a) {
+                let idx = funcs.len()
+                known.insert(a, idx)
+                funcs.push(FuncInfo {
+                    addr: a,
+                    size: 0u64,
+                    name: "",
+                    from_sym: false,
+                })
+            }
+            di = di + 1u64
+        }
+    }
+
+    funcs.sort_by(|a, b| a.addr.cmp(b.addr))
+
+    let b3 = if want_hash { compute_blake3_hex(bview) } else { "" }
+    LoadedBinary {
+        path: path.clone(),
+        format: "ELF64",
+        arch_name: arch_name,
+        arch: arch,
+        cc: cc,
+        entry_vaddr: file.ehdr.e_entry,
+        bytes: move bytes,
+        sections: move sections,
+        imports: move imports,
+        exports: move exports,
+        seg_descs: move seg_descs,
+        sym_descs: move sym_descs,
+        str_blob: move str_blob,
+        funcs: move funcs,
+        text_off: text_off,
+        text_vaddr: text_vaddr,
+        text_size: text_size,
+        rodata_off: rodata_off,
+        rodata_vaddr: rodata_vaddr,
+        rodata_size: rodata_size,
+        eh_off: eh_off,
+        eh_vaddr: eh_vaddr,
+        eh_size: eh_size,
+        debug_line_off: debug_line_off,
+        debug_line_size: debug_line_size,
+        debug_line_str_off: debug_line_str_off,
+        debug_line_str_size: debug_line_str_size,
+        debug_info_off: debug_info_off,
+        debug_info_size: debug_info_size,
+        debug_abbrev_off: debug_abbrev_off,
+        debug_abbrev_size: debug_abbrev_size,
+        debug_str_off: debug_str_off,
+        debug_str_size: debug_str_size,
+        blake3_hex: b3,
+        eh_count: eh_count,
+    }
+}
+
+fn load_u16_end(b: [u8], off: u64, be: bool) -> u16 {
+    if off + 2u64 > b.len() { return 0u16 }
+    if be {
+        (b[off].to_u16() << 8u16) | b[off + 1u64].to_u16()
+    } else {
+        b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+    }
+}
+
+fn load_u32_end(b: [u8], off: u64, be: bool) -> u32 {
+    if off + 4u64 > b.len() { return 0u32 }
+    if be {
+        (b[off].to_u32() << 24u32) | (b[off + 1u64].to_u32() << 16u32) |
+        (b[off + 2u64].to_u32() << 8u32) | b[off + 3u64].to_u32()
+    } else {
+        b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32) |
+        (b[off + 2u64].to_u32() << 16u32) | (b[off + 3u64].to_u32() << 24u32)
+    }
+}
+
+fn load_elf32_image(path: str, move bytes: Vec<u8>) -> Option<LoadedBinary> needs { BdNative } {
+    let bview: [u8] = bytes
+    if bview.len() < 52u64 { return .None }
+    if bview[0] != 0x7Fu8 || bview[1] != 69u8 || bview[2] != 76u8 || bview[3] != 70u8 || bview[4] != 1u8 {
+        return .None
+    }
+    let be = bview[5] == 2u8
+    let e_machine = load_u16_end(bview, 18u64, be)
+    let e_entry = load_u32_end(bview, 24u64, be).to_u64()
+    let e_shoff = load_u32_end(bview, 32u64, be).to_u64()
+    let e_shentsize = load_u16_end(bview, 46u64, be).to_u64()
+    let e_shnum = load_u16_end(bview, 48u64, be).to_u64()
+    let e_shstrndx = load_u16_end(bview, 50u64, be).to_u64()
+
+    let arch: u32 = if e_machine == 3u16 { ARCH_X86_32 }
+        else if e_machine == 8u16 { ARCH_MIPS32 }
+        else if e_machine == 40u16 { ARCH_ARM32 }
+        else if e_machine == 20u16 { ARCH_PPC32 }
+        else { ARCH_X86_32 }
+    let arch_name: str = if arch == ARCH_MIPS32 { "mips32" }
+        else if arch == ARCH_ARM32 { "arm32" }
+        else if arch == ARCH_PPC32 { "ppc32" }
+        else { "x86-32" }
+    let cc: u32 = if arch == ARCH_MIPS32 { CC_MIPS32 }
+        else if arch == ARCH_ARM32 { CC_AAPCS32 }
+        else if arch == ARCH_PPC32 { CC_PPC32 }
+        else { CC_CDECL32 }
+
+    let shstr_off: u64 = 0u64
+    let shstr_sz: u64 = 0u64
+    if e_shoff > 0u64 && e_shentsize >= 40u64 && e_shstrndx < e_shnum {
+        let sso = e_shoff + e_shstrndx * e_shentsize
+        if sso + 24u64 <= bview.len() {
+            shstr_off = load_u32_end(bview, sso + 16u64, be).to_u64()
+            shstr_sz = load_u32_end(bview, sso + 20u64, be).to_u64()
+        }
+    }
+    let has_shstr = shstr_off <= bview.len() && shstr_sz <= bview.len() - shstr_off && shstr_sz > 0u64
+
+    let sections: Vec<SectionInfo> = []
+    let imports: Vec<ImportInfo> = []
+    let exports: Vec<ExportInfo> = []
+    let seg_descs: Vec<BdSegDesc> = []
+    let sym_descs: Vec<BdSymDesc> = []
+    let str_blob = std.bytes.Bytes.with_capacity(4096u64)
+    let funcs: Vec<FuncInfo> = []
+    let text_off: u64 = 0u64
+    let text_vaddr: u64 = 0u64
+    let text_size: u64 = 0u64
+    let rodata_off: u64 = 0u64
+    let rodata_vaddr: u64 = 0u64
+    let rodata_size: u64 = 0u64
+    let debug_line_off: u64 = 0u64
+    let debug_line_size: u64 = 0u64
+    let debug_info_off: u64 = 0u64
+    let debug_info_size: u64 = 0u64
+    let debug_abbrev_off: u64 = 0u64
+    let debug_abbrev_size: u64 = 0u64
+    let debug_str_off: u64 = 0u64
+    let debug_str_size: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < e_shnum && e_shentsize >= 40u64 {
+        let so = e_shoff + i * e_shentsize
+        if so + 40u64 > bview.len() { break }
+        let sh_name = load_u32_end(bview, so, be).to_u64()
+        let sh_type = load_u32_end(bview, so + 4u64, be)
+        let sh_flags = load_u32_end(bview, so + 8u64, be)
+        let sh_addr = load_u32_end(bview, so + 12u64, be).to_u64()
+        let sh_off = load_u32_end(bview, so + 16u64, be).to_u64()
+        let sh_sz = load_u32_end(bview, so + 20u64, be).to_u64()
+        let sh_link = load_u32_end(bview, so + 24u64, be).to_u64()
+        let sh_entsize = load_u32_end(bview, so + 36u64, be).to_u64()
+        let sname = if has_shstr && sh_name < shstr_sz { read_cstr_slice(bview[shstr_off..(shstr_off + shstr_sz)], sh_name) } else { "" }
+        let fl: u32 = (if (sh_flags & 2u32) != 0u32 { 1u32 } else { 0u32 }) |
+            (if (sh_flags & 1u32) != 0u32 { 2u32 } else { 0u32 }) |
+            (if (sh_flags & 4u32) != 0u32 { 4u32 } else { 0u32 })
+        if sh_type != 8u32 && sh_sz > 0u64 && sh_off <= bview.len() && sh_sz <= bview.len() - sh_off {
+            if sname == ".debug_line" { debug_line_off = sh_off; debug_line_size = sh_sz }
+            else if sname == ".debug_info" { debug_info_off = sh_off; debug_info_size = sh_sz }
+            else if sname == ".debug_abbrev" { debug_abbrev_off = sh_off; debug_abbrev_size = sh_sz }
+            else if sname == ".debug_str" { debug_str_off = sh_off; debug_str_size = sh_sz }
+            if sh_addr > 0u64 {
+                sections.push(SectionInfo { name: sname.clone(), vaddr: sh_addr, file_off: sh_off, size: sh_sz, flags: fl })
+                seg_descs.push(BdSegDesc { vaddr: sh_addr, file_off: sh_off, size: sh_sz, flags: fl, pad: 0u32 })
+                if sname == ".text" || (text_size == 0u64 && (fl & 4u32) != 0u32) {
+                    text_off = sh_off; text_vaddr = sh_addr; text_size = sh_sz
+                } else if sname == ".rodata" && rodata_size == 0u64 {
+                    rodata_off = sh_off; rodata_vaddr = sh_addr; rodata_size = sh_sz
+                }
+            }
+        }
+        // Parse ELF32 SHT_SYMTAB (2) / SHT_DYNSYM (11)
+        if (sh_type == 2u32 || sh_type == 11u32) && sh_entsize >= 16u64 && sh_link < e_shnum && sh_off <= bview.len() && sh_sz <= bview.len() - sh_off {
+            let lso = e_shoff + sh_link * e_shentsize
+            if lso + 24u64 <= bview.len() {
+                let st_off = load_u32_end(bview, lso + 16u64, be).to_u64()
+                let st_sz = load_u32_end(bview, lso + 20u64, be).to_u64()
+                if st_off <= bview.len() && st_sz <= bview.len() - st_off && st_sz > 0u64 {
+                    let stab = bview[st_off..(st_off + st_sz)]
+                    let n_sym = sh_sz / sh_entsize
+                    let k: u64 = 1u64
+                    while k < n_sym {
+                        let eo = sh_off + k * sh_entsize
+                        if eo + 16u64 > bview.len() { break }
+                        let nm_i = load_u32_end(bview, eo, be).to_u64()
+                        let val = load_u32_end(bview, eo + 4u64, be).to_u64()
+                        let sz = load_u32_end(bview, eo + 8u64, be).to_u64()
+                        let info = bview[eo + 12u64]
+                        let shndx = load_u16_end(bview, eo + 14u64, be)
+                        let st_type = info & 0xFu8
+                        let st_bind = info >> 4u8
+                        if nm_i < stab.len() {
+                            let nm = read_cstr_slice(stab, nm_i)
+                            if !nm.is_empty() {
+                                if shndx == 0u16 && st_bind == 1u8 {
+                                    imports.push(ImportInfo { name: nm, got_addr: 0u64, plt_addr: 0u64 })
+                                } else if st_type == 2u8 && val != 0u64 {
+                                    push_sym_name(mut str_blob, mut sym_descs, val, sz, nm.clone(), 0u8)
+                                    funcs.push(FuncInfo { addr: val, size: sz, name: nm.clone(), from_sym: true })
+                                    if st_bind == 1u8 || st_bind == 2u8 {
+                                        exports.push(ExportInfo { name: nm, addr: val, size: sz })
+                                    }
+                                }
+                            }
+                        }
+                        k = k + 1u64
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if e_entry != 0u64 && find_func_index(funcs, e_entry).is_none() {
+        funcs.push(FuncInfo { addr: e_entry, size: 0u64, name: "_start", from_sym: false })
+    }
+    funcs.sort_by(|a, b| a.addr.cmp(b.addr))
+    let b3 = compute_blake3_hex(bview)
+    .Some(LoadedBinary {
+        path: path.clone(),
+        format: if be { "ELF32-BE" } else { "ELF32-LE" },
+        arch_name: arch_name,
+        arch: arch,
+        cc: cc,
+        entry_vaddr: e_entry,
+        bytes: move bytes,
+        sections: move sections,
+        imports: move imports,
+        exports: move exports,
+        seg_descs: move seg_descs,
+        sym_descs: move sym_descs,
+        str_blob: move str_blob,
+        funcs: move funcs,
+        text_off: text_off,
+        text_vaddr: text_vaddr,
+        text_size: text_size,
+        rodata_off: rodata_off,
+        rodata_vaddr: rodata_vaddr,
+        rodata_size: rodata_size,
+        eh_off: 0u64,
+        eh_vaddr: 0u64,
+        eh_size: 0u64,
+        debug_line_off: debug_line_off,
+        debug_line_size: debug_line_size,
+        debug_line_str_off: 0u64,
+        debug_line_str_size: 0u64,
+        debug_info_off: debug_info_off,
+        debug_info_size: debug_info_size,
+        debug_abbrev_off: debug_abbrev_off,
+        debug_abbrev_size: debug_abbrev_size,
+        debug_str_off: debug_str_off,
+        debug_str_size: debug_str_size,
+        blake3_hex: b3,
+        eh_count: 0u64,
+    })
+}
+
+fn load_pe_exports(
+    bview: [u8],
+    pe: view binfmt.PeFile,
+    mut str_blob: std.bytes.Bytes,
+    mut sym_descs: Vec<BdSymDesc>,
+    mut funcs: Vec<FuncInfo>,
+    mut exports: Vec<ExportInfo>,
+) {
+    if pe.export_rva == 0u32 { return }
+    let .Some(edir_off) = binfmt.rva_to_offset(pe, pe.export_rva) else { return }
+    if edir_off + 40u64 > bview.len() { return }
+    let n_names = std.bytes.load_u32_le(bview, edir_off + 24u64).to_u64()
+    let funcs_rva = std.bytes.load_u32_le(bview, edir_off + 28u64)
+    let names_rva = std.bytes.load_u32_le(bview, edir_off + 32u64)
+    let ords_rva = std.bytes.load_u32_le(bview, edir_off + 36u64)
+    let .Some(funcs_off) = binfmt.rva_to_offset(pe, funcs_rva) else { return }
+    let .Some(names_off) = binfmt.rva_to_offset(pe, names_rva) else { return }
+    let .Some(ords_off) = binfmt.rva_to_offset(pe, ords_rva) else { return }
+    let lim = if n_names > 16384u64 { 16384u64 } else { n_names }
+    let i: u64 = 0u64
+    while i < lim {
+        if names_off + i * 4u64 + 4u64 > bview.len() || ords_off + i * 2u64 + 2u64 > bview.len() { break }
+        let nrva = std.bytes.load_u32_le(bview, names_off + i * 4u64)
+        let ord = std.bytes.load_u16_le(bview, ords_off + i * 2u64).to_u64()
+        if funcs_off + ord * 4u64 + 4u64 > bview.len() { i = i + 1u64; continue }
+        let frva = std.bytes.load_u32_le(bview, funcs_off + ord * 4u64)
+        let va = pe.header.image_base + frva.to_u64()
+        match binfmt.rva_to_offset(pe, nrva) {
+            .Some(no) => {
+                let nm = read_cstr_slice(bview, no)
+                if !nm.is_empty() && frva != 0u32 {
+                    exports.push(ExportInfo { name: nm.clone(), addr: va, size: 0u64 })
+                    push_sym_name(mut str_blob, mut sym_descs, va, 0u64, nm.clone(), 0u8)
+                    funcs.push(FuncInfo { addr: va, size: 0u64, name: nm, from_sym: true })
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn load_binary(path: str) -> LoadedBinary needs { std.sys.Fs, BdNative } fails { std.sys.IoError, std.Malformed } {
+    load_binary_opts(path, true)?
+}
+
+pub fn load_binary_opts(path: str, want_hash: bool) -> LoadedBinary needs { std.sys.Fs, BdNative } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read(path)?
+    let bview: [u8] = bytes
+    match binfmt.parse_elf64(bview) {
+        .Some(elf) => return load_elf64_image(path.clone(), move bytes, elf, want_hash),
+        .None => {}
+    }
+    if bview.len() >= 52u64 && bview[0] == 0x7Fu8 && bview[1] == 69u8 && bview[2] == 76u8 && bview[3] == 70u8 && bview[4] == 1u8 {
+        match load_elf32_image(path.clone(), move bytes) {
+            .Some(img32) => return img32,
+            .None => fail std.Malformed { at: 0u64 },
+        }
+    }
+    match binfmt.parse_pe(bview) {
+        .Some(pe) => {
+            let arch: u32 = if pe.header.machine == binfmt.PE_MACHINE_ARM64 { ARCH_AARCH64 } else { ARCH_X86_64 }
+            let seg_descs: Vec<BdSegDesc> = []
+            let sections: Vec<SectionInfo> = []
+            let imports: Vec<ImportInfo> = []
+            let exports: Vec<ExportInfo> = []
+            let sym_descs: Vec<BdSymDesc> = []
+            let str_blob = std.bytes.Bytes.with_capacity(4096u64)
+            let text_off: u64 = 0u64
+            let text_vaddr: u64 = 0u64
+            let text_size: u64 = 0u64
+            let rodata_off: u64 = 0u64
+            let rodata_vaddr: u64 = 0u64
+            let rodata_size: u64 = 0u64
+            let i: u64 = 0u64
+            while i < pe.sections.len() {
+                let sec = pe.sections[i]
+                let sname = sec.name()
+                let f: u32 = 1u32 | (if sec.executable() { 4u32 } else { 0u32 })
+                let va = pe.header.image_base + sec.virtual_address.to_u64()
+                let sz = sec.size_of_raw_data.to_u64()
+                let fo = sec.pointer_to_raw_data.to_u64()
+                if sz > 0u64 && fo <= bview.len() && sz <= bview.len() - fo {
+                    sections.push(SectionInfo { name: sname.clone(), vaddr: va, file_off: fo, size: sz, flags: f })
+                    seg_descs.push(BdSegDesc { vaddr: va, file_off: fo, size: sz, flags: f, pad: 0u32 })
+                    if sec.executable() && text_size == 0u64 {
+                        text_off = fo
+                        text_vaddr = va
+                        text_size = sz
+                    } else if sname == ".rdata" && rodata_size == 0u64 {
+                        rodata_off = fo
+                        rodata_vaddr = va
+                        rodata_size = sz
+                    }
+                }
+                i = i + 1u64
+            }
+            let entry = pe.header.image_base + pe.header.address_of_entry_point.to_u64()
+            let funcs: Vec<FuncInfo> = [FuncInfo { addr: entry, size: 0u64, name: "_start", from_sym: false }]
+            let pe_imps = binfmt.parse_imports(bview, pe)
+            let di: u64 = 0u64
+            while di < pe_imps.len() {
+                let dll = pe_imps[di].dll.clone()
+                let fi: u64 = 0u64
+                while fi < pe_imps[di].functions.len() {
+                    let fn_nm = pe_imps[di].functions[fi].clone()
+                    imports.push(ImportInfo { name: "${dll}!${fn_nm}", got_addr: 0u64, plt_addr: 0u64 })
+                    fi = fi + 1u64
+                }
+                di = di + 1u64
+            }
+            load_pe_exports(bview, pe, mut str_blob, mut sym_descs, mut funcs, mut exports)
+            if text_size > 0u64 && text_off <= bview.len() && text_size <= bview.len() - text_off {
+                let disc = Vec.filled<u64>(8192u64, 0u64)
+                let n_found = BdNative.discover_funcs(arch, bview[text_off..(text_off + text_size)], text_vaddr, mut disc)
+                let known = std.Set.new<u64>()
+                let k0: u64 = 0u64
+                while k0 < funcs.len() { known.insert(funcs[k0].addr); k0 = k0 + 1u64 }
+                let dj: u64 = 0u64
+                while dj < n_found {
+                    if !known.contains(disc[dj]) {
+                        known.insert(disc[dj])
+                        funcs.push(FuncInfo { addr: disc[dj], size: 0u64, name: "", from_sym: false })
+                    }
+                    dj = dj + 1u64
+                }
+            }
+            funcs.sort_by(|a, b| a.addr.cmp(b.addr))
+            let b3 = compute_blake3_hex(bview)
+            return LoadedBinary {
+                path: path.clone(),
+                format: "PE",
+                arch_name: if arch == ARCH_AARCH64 { "aarch64" } else { "x86-64" },
+                arch: arch,
+                cc: if arch == ARCH_AARCH64 { CC_AAPCS64 } else { CC_WIN64 },
+                entry_vaddr: entry,
+                bytes: move bytes,
+                sections: move sections,
+                imports: move imports,
+                exports: move exports,
+                seg_descs: move seg_descs,
+                sym_descs: move sym_descs,
+                str_blob: move str_blob,
+                funcs: move funcs,
+                text_off: text_off,
+                text_vaddr: text_vaddr,
+                text_size: text_size,
+                rodata_off: rodata_off,
+                rodata_vaddr: rodata_vaddr,
+                rodata_size: rodata_size,
+                eh_off: 0u64,
+                eh_vaddr: 0u64,
+                eh_size: 0u64,
+                debug_line_off: 0u64,
+                debug_line_size: 0u64,
+                debug_line_str_off: 0u64,
+                debug_line_str_size: 0u64,
+                debug_info_off: 0u64,
+                debug_info_size: 0u64,
+                debug_abbrev_off: 0u64,
+                debug_abbrev_size: 0u64,
+                debug_str_off: 0u64,
+                debug_str_size: 0u64,
+                blake3_hex: b3,
+                eh_count: 0u64,
+            }
+        }
+        .None => {}
+    }
+    match binfmt.parse_macho64(bview) {
+        .Some(mo) => {
+            let arch: u32 = if mo.header.cputype == binfmt.CPU_TYPE_X86_64 { ARCH_X86_64 } else { ARCH_AARCH64 }
+            let arch_name: str = if arch == ARCH_X86_64 { "x86-64" } else { "aarch64" }
+            let cc: u32 = if arch == ARCH_X86_64 { CC_SYSV_AMD64 } else { CC_AAPCS64 }
+            let seg_descs: Vec<BdSegDesc> = []
+            let sections: Vec<SectionInfo> = []
+            let imports: Vec<ImportInfo> = []
+            let exports: Vec<ExportInfo> = []
+            let sym_descs: Vec<BdSymDesc> = []
+            let funcs: Vec<FuncInfo> = []
+            let str_blob = std.bytes.Bytes.with_capacity(4096u64)
+            let text_off: u64 = 0u64
+            let text_vaddr: u64 = 0u64
+            let text_size: u64 = 0u64
+            let text_seg_va: u64 = 0u64
+            let si: u64 = 0u64
+            while si < mo.segments.len() {
+                let sg = mo.segments[si]
+                if binfmt.macho_name(sg.segname) == "__TEXT" {
+                    text_seg_va = sg.vmaddr
+                }
+                si = si + 1u64
+            }
+            let i: u64 = 0u64
+            while i < mo.sections.len() {
+                let sec = mo.sections[i]
+                let fo = mo.slice_offset + sec.offset.to_u64()
+                if sec.size > 0u64 && fo <= bview.len() && sec.size <= bview.len() - fo {
+                    let sname = binfmt.macho_name(sec.sectname)
+                    let is_text = sname == "__text"
+                    let f: u32 = 1u32 | (if is_text { 4u32 } else { 0u32 })
+                    sections.push(SectionInfo { name: sname, vaddr: sec.addr, file_off: fo, size: sec.size, flags: f })
+                    seg_descs.push(BdSegDesc { vaddr: sec.addr, file_off: fo, size: sec.size, flags: f, pad: 0u32 })
+                    if is_text {
+                        text_off = fo
+                        text_vaddr = sec.addr
+                        text_size = sec.size
+                    }
+                }
+                i = i + 1u64
+            }
+            let entry_va = match mo.entryoff {
+                .Some(eo) => text_seg_va + eo
+                .None => text_vaddr
+            }
+            // Parse Mach-O64 LC_SYMTAB nlist_64 entries with exact virtual addresses
+            match mo.symtab {
+                .Some(st) => {
+                    let syms_off = mo.slice_offset + st.symoff.to_u64()
+                    let strs_off = mo.slice_offset + st.stroff.to_u64()
+                    let strs_sz = st.strsize.to_u64()
+                    if strs_off <= bview.len() && strs_sz <= bview.len() - strs_off {
+                        let strtab = bview[strs_off..(strs_off + strs_sz)]
+                        let k: u64 = 0u64
+                        let lim = st.nsyms.to_u64()
+                        while k < lim {
+                            let eo = syms_off + k * 16u64
+                            if eo + 16u64 > bview.len() { break }
+                            let strx = std.bytes.load_u32_le(bview, eo).to_u64()
+                            let n_type = bview[eo + 4u64]
+                            let n_value = std.bytes.load_u64_le(bview, eo + 8u64)
+                            if (n_type & binfmt.N_STAB) == 0u8 && strx > 0u64 && strx < strtab.len() {
+                                let nm = read_cstr_slice(strtab, strx)
+                                let tag = n_type & binfmt.N_TYPE
+                                let is_ext = (n_type & binfmt.N_EXT) != 0u8
+                                if !nm.is_empty() {
+                                    if tag == binfmt.N_UNDF && is_ext {
+                                        imports.push(ImportInfo { name: nm, got_addr: 0u64, plt_addr: 0u64 })
+                                    } else if tag == binfmt.N_SECT && n_value != 0u64 {
+                                        push_sym_name(mut str_blob, mut sym_descs, n_value, 0u64, nm.clone(), 0u8)
+                                        funcs.push(FuncInfo { addr: n_value, size: 0u64, name: nm.clone(), from_sym: true })
+                                        if is_ext {
+                                            exports.push(ExportInfo { name: nm, addr: n_value, size: 0u64 })
+                                        }
+                                    }
+                                }
+                            }
+                            k = k + 1u64
+                        }
+                    }
+                }
+                .None => {}
+            }
+            if entry_va != 0u64 && find_func_index(funcs, entry_va).is_none() {
+                funcs.push(FuncInfo { addr: entry_va, size: 0u64, name: "_start", from_sym: false })
+            }
+            if text_size > 0u64 && text_off <= bview.len() && text_size <= bview.len() - text_off {
+                let disc = Vec.filled<u64>(8192u64, 0u64)
+                let n_found = BdNative.discover_funcs(arch, bview[text_off..(text_off + text_size)], text_vaddr, mut disc)
+                let known = std.Set.new<u64>()
+                let k0: u64 = 0u64
+                while k0 < funcs.len() { known.insert(funcs[k0].addr); k0 = k0 + 1u64 }
+                let dj: u64 = 0u64
+                while dj < n_found {
+                    if !known.contains(disc[dj]) {
+                        known.insert(disc[dj])
+                        funcs.push(FuncInfo { addr: disc[dj], size: 0u64, name: "", from_sym: false })
+                    }
+                    dj = dj + 1u64
+                }
+            }
+            funcs.sort_by(|a, b| a.addr.cmp(b.addr))
+            let b3 = compute_blake3_hex(bview)
+            return LoadedBinary {
+                path: path.clone(),
+                format: "Mach-O64",
+                arch_name: arch_name,
+                arch: arch,
+                cc: cc,
+                entry_vaddr: entry_va,
+                bytes: move bytes,
+                sections: move sections,
+                imports: move imports,
+                exports: move exports,
+                seg_descs: move seg_descs,
+                sym_descs: move sym_descs,
+                str_blob: move str_blob,
+                funcs: move funcs,
+                text_off: text_off,
+                text_vaddr: text_vaddr,
+                text_size: text_size,
+                rodata_off: 0u64,
+                rodata_vaddr: 0u64,
+                rodata_size: 0u64,
+                eh_off: 0u64,
+                eh_vaddr: 0u64,
+                eh_size: 0u64,
+                debug_line_off: 0u64,
+                debug_line_size: 0u64,
+                debug_line_str_off: 0u64,
+                debug_line_str_size: 0u64,
+                debug_info_off: 0u64,
+                debug_info_size: 0u64,
+                debug_abbrev_off: 0u64,
+                debug_abbrev_size: 0u64,
+                debug_str_off: 0u64,
+                debug_str_size: 0u64,
+                blake3_hex: b3,
+                eh_count: 0u64,
+            }
+        }
+        .None => {}
+    }
+    fail std.Malformed { at: 0u64 }
+}
+
+fn find_func_exact(funcs: [FuncInfo], addr: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = funcs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let fa = funcs[mid].addr
+        if fa < addr { lo = mid + 1u64 }
+        else if fa > addr { hi = mid }
+        else { return .Some(mid) }
+    }
+    .None
+}
+
+pub fn lookup_func_name(bin: LoadedBinary, overlay: OverlayStore, addr: u64) -> str {
+    let oi: u64 = 0u64
+    while oi < overlay.entries.len() {
+        if overlay.entries[oi].addr == addr && !overlay.entries[oi].name.is_empty() {
+            return overlay.entries[oi].name.clone()
+        }
+        oi = oi + 1u64
+    }
+    match find_func_exact(bin.funcs, addr) {
+        .Some(idx) => {
+            if !bin.funcs[idx].name.is_empty() {
+                return bin.funcs[idx].name.clone()
+            }
+        }
+        .None => {}
+    }
+    let ii: u64 = 0u64
+    while ii < bin.imports.len() {
+        if bin.imports[ii].plt_addr == addr || bin.imports[ii].got_addr == addr {
+            return "${bin.imports[ii].name}@plt"
+        }
+        ii = ii + 1u64
+    }
+    "sub_${hex_u64(addr)}"
+}
+
+pub fn containing_func_addr(bin: LoadedBinary, addr: u64) -> u64 {
+    let n = bin.funcs.len()
+    if n == 0u64 { return 0u64 }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if bin.funcs[mid].addr <= addr { lo = mid + 1u64 }
+        else { hi = mid }
+    }
+    if lo == 0u64 { return 0u64 }
+    let idx = lo - 1u64
+    let f = bin.funcs[idx]
+    if f.addr == addr { return f.addr }
+    if f.size > 0u64 && addr >= f.addr && addr < f.addr + f.size {
+        return f.addr
+    }
+    0u64
+}
+
+pub fn collect_xrefs_raw(bin: LoadedBinary) -> (Vec<BdXref>, u64) needs { BdNative } {
+    if bin.text_size == 0u64 || bin.text_off > bin.bytes.len() || bin.text_size > bin.bytes.len() - bin.text_off {
+        return ([], 0u64)
+    }
+    let est = bin.text_size >> 2u64
+    let cap: u64 = if est < 256u64 { 256u64 } else if est > 65536u64 { 65536u64 } else { est }
+    let out = Vec.filled<BdXref>(cap, BdXref { from_vaddr: 0u64, to_vaddr: 0u64, kind: 0u32, pad: 0u32 })
+    let bv: [u8] = bin.bytes
+    let n = BdNative.build_xrefs(bin.arch, bv[bin.text_off..(bin.text_off + bin.text_size)], bin.text_vaddr, mut out)
+    (move out, n)
+}
+
+pub fn collect_callgraph_raw(bin: LoadedBinary, max_edges: u64) -> (Vec<BdXref>, u64) needs { BdNative } {
+    if max_edges == 0u64 || bin.text_size == 0u64 || bin.text_off > bin.bytes.len() || bin.text_size > bin.bytes.len() - bin.text_off {
+        return ([], 0u64)
+    }
+    let cap: u64 = if max_edges > 65536u64 { 65536u64 } else { max_edges }
+    let out = Vec.filled<BdXref>(cap, BdXref { from_vaddr: 0u64, to_vaddr: 0u64, kind: 0u32, pad: 0u32 })
+    let bv: [u8] = bin.bytes
+    let n = BdNative.build_callgraph_xrefs(bin.arch, bv[bin.text_off..(bin.text_off + bin.text_size)], bin.text_vaddr, mut out)
+    (move out, n)
+}
+
+pub fn collect_xrefs(bin: LoadedBinary) -> Vec<BdXref> needs { BdNative } {
+    let (out, n) = collect_xrefs_raw(bin)
+    if n == out.len() { return move out }
+    let res: Vec<BdXref> = []
+    let i: u64 = 0u64
+    while i < n {
+        res.push(out[i])
+        i = i + 1u64
+    }
+    move res
+}
+
+pub fn search_binary_bytes(bin: LoadedBinary, pattern: [u8], mask: [u8], limit: u64) -> Vec<u64> needs { BdNative } {
+    let hits: Vec<u64> = []
+    if pattern.len() == 0u64 || limit == 0u64 { return move hits }
+    let bv: [u8] = bin.bytes
+    let si: u64 = 0u64
+    while si < bin.sections.len() && hits.len() < limit {
+        let sec = bin.sections[si]
+        if sec.size >= pattern.len() && sec.file_off <= bv.len() && sec.size <= bv.len() - sec.file_off {
+            let rem = limit - hits.len()
+            let cap = if rem > 4096u64 { 4096u64 } else { rem }
+            let buf = Vec.filled<u64>(cap, 0u64)
+            let n = BdNative.search_bytes(bv[sec.file_off..(sec.file_off + sec.size)], sec.vaddr, pattern, mask, mut buf)
+            let j: u64 = 0u64
+            while j < n {
+                hits.push(buf[j])
+                j = j + 1u64
+            }
+        }
+        si = si + 1u64
+    }
+    move hits
+}
+
+pub fn find_constant_refs(bin: LoadedBinary, val: u64, width: u32, limit: u64) -> Vec<u64> needs { BdNative } {
+    let pat: Vec<u8> = []
+    let mask: Vec<u8> = []
+    let nbytes: u32 = if width == 8u32 || val > 0xFFFFFFFFu64 { 8u32 } else { 4u32 }
+    let i: u32 = 0u32
+    while i < nbytes {
+        let shift = (i * 8u32).to_u64()
+        pat.push(((val >> shift) & 0xFFu64).to_u8())
+        mask.push(1u8)
+        i = i + 1u32
+    }
+    search_binary_bytes(bin, pat, mask, limit)
+}
+
+pub fn vaddr_to_file_off(bin: LoadedBinary, addr: u64) -> Option<(u64, u64)> {
+    let i: u64 = 0u64
+    while i < bin.sections.len() {
+        let s = bin.sections[i]
+        if addr >= s.vaddr && addr < s.vaddr + s.size {
+            let delta = addr - s.vaddr
+            return .Some((s.file_off + delta, s.size - delta))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn read_vaddr_bytes(bin: LoadedBinary, addr: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let .Some((fo, avail)) = vaddr_to_file_off(bin, addr) else { return move out }
+    let take = if len < avail { len } else { avail }
+    let bv: [u8] = bin.bytes
+    if fo > bv.len() || take > bv.len() - fo { return move out }
+    let i: u64 = 0u64
+    while i < take {
+        out.push(bv[fo + i])
+        i = i + 1u64
+    }
+    move out
+}
+
+pub fn apply_byte_patches(bin: LoadedBinary, overlay: OverlayStore) -> Vec<u8> {
+    let out = bin.bytes.clone()
+    let pi: u64 = 0u64
+    while pi < overlay.patches.len() {
+        let pe = overlay.patches[pi]
+        let (pat, mask) = parse_aob_pattern(pe.hex)
+        match vaddr_to_file_off(bin, pe.addr) {
+            .Some((fo, avail)) => {
+                let k: u64 = 0u64
+                while k < pat.len() && k < avail && fo + k < out.len() {
+                    if mask[k] != 0u8 { out[fo + k] = pat[k] }
+                    k = k + 1u64
+                }
+            }
+            .None => {}
+        }
+        pi = pi + 1u64
+    }
+    move out
+}
+
+pub fn lookup_dwarf_line_native(bin: LoadedBinary, addr: u64) -> str needs { BdNative } {
+    if bin.debug_line_size == 0u64 || bin.debug_line_off > bin.bytes.len() || bin.debug_line_size > bin.bytes.len() - bin.debug_line_off {
+        return ""
+    }
+    let bv: [u8] = bin.bytes
+    let dl = bv[bin.debug_line_off..(bin.debug_line_off + bin.debug_line_size)]
+    let empty_ls: Vec<u8> = []
+    let has_ls = bin.debug_line_str_size > 0u64 && bin.debug_line_str_off <= bv.len() && bin.debug_line_str_size <= bv.len() - bin.debug_line_str_off
+    let ls = if has_ls { bv[bin.debug_line_str_off..(bin.debug_line_str_off + bin.debug_line_str_size)] } else { empty_ls.view_of() }
+    let out = Vec.filled<u8>(512u64, 0u8)
+    let out_len: u64 = 0u64
+    let rc = BdNative.dwarf_line_lookup(dl, ls, addr, mut out, mut out_len)
+    if rc != 0i32 || out_len == 0u64 { return "" }
+    let ov: [u8] = out
+    try { std.text.from_utf8_slice(ov[0u64..out_len])? } catch { _ => "" }
+}
+
+pub fn resolve_target(bin: LoadedBinary, overlay: OverlayStore, target: str) -> Option<(u64, u64)> {
+    match parse_addr_u64(target) {
+        .Some(a) => {
+            let i: u64 = 0u64
+            while i < bin.funcs.len() {
+                if bin.funcs[i].addr == a {
+                    let end = if bin.funcs[i].size > 0u64 { a + bin.funcs[i].size } else { 0u64 }
+                    return .Some((a, end))
+                }
+                i = i + 1u64
+            }
+            return .Some((a, 0u64))
+        }
+        .None => {}
+    }
+    let oi: u64 = 0u64
+    while oi < overlay.entries.len() {
+        if overlay.entries[oi].name == target {
+            return .Some((overlay.entries[oi].addr, 0u64))
+        }
+        oi = oi + 1u64
+    }
+    let i: u64 = 0u64
+    while i < bin.funcs.len() {
+        if bin.funcs[i].name == target {
+            let end = if bin.funcs[i].size > 0u64 { bin.funcs[i].addr + bin.funcs[i].size } else { 0u64 }
+            return .Some((bin.funcs[i].addr, end))
+        }
+        i = i + 1u64
+    }
+    let needle = std.text.ascii_lower_str(target)
+    let j: u64 = 0u64
+    while j < bin.funcs.len() {
+        if std.text.ascii_lower_str(bin.funcs[j].name).contains(needle) {
+            let end = if bin.funcs[j].size > 0u64 { bin.funcs[j].addr + bin.funcs[j].size } else { 0u64 }
+            return .Some((bin.funcs[j].addr, end))
+        }
+        j = j + 1u64
+    }
+    .None
+}
+
+@derive(std.Json)
+pub struct DwarfFieldJson {
+    pub name: str = ""
+    pub field_type: str = ""
+    pub offset: u32 = 0u32
+}
+
+@derive(std.Json)
+pub struct DwarfStructJson {
+    pub name: str = ""
+    pub size: u32 = 0u32
+    pub fields: Vec<DwarfFieldRaw> = []
+}
+
+@derive(std.Json)
+pub struct DwarfFieldRaw {
+    pub name: str = ""
+    pub offset: u32 = 0u32
+}
+
+@derive(std.Json)
+pub struct DwarfParamRaw {
+    pub name: str = ""
+}
+
+@derive(std.Json)
+pub struct DwarfSubprogRaw {
+    pub name: str = ""
+    pub addr: str = ""
+    pub ret: str = ""
+    pub params: Vec<DwarfParamRaw> = []
+}
+
+pub fn extract_dwarf_types_json(bin: LoadedBinary) -> str needs { BdNative } {
+    if bin.debug_info_size == 0u64 || bin.debug_abbrev_size == 0u64 {
+        return "{\"structs\":[],\"subprograms\":[],\"types_count\":0}\n"
+    }
+    let bv: [u8] = bin.bytes
+    let empty_buf: Vec<u8> = []
+    let info_ok = bin.debug_info_off <= bv.len() && bin.debug_info_size <= bv.len() - bin.debug_info_off
+    let abbr_ok = bin.debug_abbrev_off <= bv.len() && bin.debug_abbrev_size <= bv.len() - bin.debug_abbrev_off
+    if !info_ok || !abbr_ok {
+        return "{\"structs\":[],\"subprograms\":[],\"types_count\":0}\n"
+    }
+    let info_s = bv[bin.debug_info_off..(bin.debug_info_off + bin.debug_info_size)]
+    let abbr_s = bv[bin.debug_abbrev_off..(bin.debug_abbrev_off + bin.debug_abbrev_size)]
+    let str_ok = bin.debug_str_size > 0u64 && bin.debug_str_off <= bv.len() && bin.debug_str_size <= bv.len() - bin.debug_str_off
+    let ls_ok = bin.debug_line_str_size > 0u64 && bin.debug_line_str_off <= bv.len() && bin.debug_line_str_size <= bv.len() - bin.debug_line_str_off
+    let str_s = if str_ok { bv[bin.debug_str_off..(bin.debug_str_off + bin.debug_str_size)] } else { empty_buf.view_of() }
+    let ls_s = if ls_ok { bv[bin.debug_line_str_off..(bin.debug_line_str_off + bin.debug_line_str_size)] } else { empty_buf.view_of() }
+
+    let out_buf = Vec.filled<u8>(524288u64, 0u8)
+    let out_len: u64 = 0u64
+    let rc = BdNative.parse_dwarf_types(info_s, abbr_s, str_s, ls_s, mut out_buf, mut out_len)
+    if rc != 0i32 || out_len == 0u64 {
+        return "{\"structs\":[],\"subprograms\":[],\"types_count\":0}\n"
+    }
+    let ov: [u8] = out_buf
+    try { std.text.from_utf8_slice(ov[0u64..out_len])? } catch { _ => "{\"structs\":[],\"subprograms\":[],\"types_count\":0}\n" }
+}
+
+pub fn find_str_opt(s: str, key: str) -> Option<u64> {
+    try { .Some(s.find(key)?) } catch { _ => .None }
+}
+
+fn json_extract_str_after(s: str, key: str) -> str {
+    match find_str_opt(s, key) {
+        .Some(pos) => {
+            let start = pos + key.len()
+            if start >= s.len() { return "" }
+            let rest = s[start..s.len()]
+            match find_str_opt(rest, "\"") {
+                .Some(end_q) => rest[0u64..end_q].clone()
+                .None => ""
+            }
+        }
+        .None => ""
+    }
+}
+
+fn json_extract_u32_after(s: str, key: str) -> u32 {
+    match find_str_opt(s, key) {
+        .Some(pos) => {
+            let start = pos + key.len()
+            if start >= s.len() { return 0u32 }
+            let b: [u8] = s
+            let e = start
+            while e < b.len() && b[e] >= 48u8 && b[e] <= 57u8 { e = e + 1u64 }
+            let ds = if e > start { s[start..e] } else { "0" }
+            try { std.num.parse_u64(ds)?.to_u32() } catch { _ => 0u32 }
+        }
+        .None => 0u32
+    }
+}
+
+// Non-destructively merges auto-recovered DWARF structs & signatures into an in-memory overlay copy
+// (never overrides user/agent entries already present).
+pub fn merge_dwarf_into_overlay(bin: LoadedBinary, mut ov: OverlayStore) needs { BdNative } {
+    if bin.debug_info_size == 0u64 || bin.debug_abbrev_size == 0u64 { return }
+    let raw = extract_dwarf_types_json(bin)
+    // Parse structs block
+    match find_str_opt(raw, "\"structs\":[") {
+        .Some(sp0) => {
+            match find_str_opt(raw, "],\"subprograms\":[") {
+                .Some(sp1) => {
+                    if sp1 > sp0 + 11u64 {
+                        let ssec = raw[(sp0 + 11u64)..sp1].clone()
+                        let s_items = ssec.split("{\"name\":\"")
+                        let si: u64 = 1u64
+                        while si < s_items.len() {
+                            let item = s_items[si]
+                            match find_str_opt(item, "\"fields\":[") {
+                                .Some(_fp) => {
+                                    let sname = match find_str_opt(item, "\"") {
+                                        .Some(q) => item[0u64..q].clone()
+                                        .None => ""
+                                    }
+                                    let ssz = json_extract_u32_after(item, "\"size\":")
+                                    let f_spec = std.bytes.Bytes.with_capacity(256u64)
+                                    let f_cnt: u64 = 0u64
+                                    let fi = si + 1u64
+                                    while fi < s_items.len() {
+                                        let fitem = s_items[fi]
+                                        if fitem.contains("\"fields\":[") { break }
+                                        let fname = match find_str_opt(fitem, "\"") {
+                                            .Some(q) => fitem[0u64..q].clone()
+                                            .None => ""
+                                        }
+                                        let ftype = json_extract_str_after(fitem, "\"type\":\"")
+                                        let foff = json_extract_u32_after(fitem, "\"offset\":")
+                                        if !fname.is_empty() && !ftype.is_empty() {
+                                            if f_cnt > 0u64 { f_spec.push_byte(44u8) }
+                                            f_spec.push_str(fname)
+                                            f_spec.push_byte(58u8)
+                                            f_spec.push_str(ftype)
+                                            f_spec.push_byte(58u8)
+                                            f_spec.push_u64(foff.to_u64())
+                                            f_cnt = f_cnt + 1u64
+                                        }
+                                        if fitem.contains("]}") { break }
+                                        fi = fi + 1u64
+                                    }
+                                    let exists = false
+                                    let ei: u64 = 0u64
+                                    while ei < ov.structs.len() {
+                                        if ov.structs[ei].name == sname { exists = true; break }
+                                        ei = ei + 1u64
+                                    }
+                                    if !exists && !sname.is_empty() && f_cnt > 0u64 {
+                                        let spec_s = try { f_spec.to_str()? } catch { _ => "" }
+                                        overlay_define_struct(mut ov, sname, ssz, spec_s)
+                                    }
+                                }
+                                .None => {}
+                            }
+                            si = si + 1u64
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    // Parse subprograms block -> attach C signature if entry has no signature yet
+    match find_str_opt(raw, "\"subprograms\":[") {
+        .Some(fp0) => {
+            match find_str_opt(raw, "],\"types_count\":") {
+                .Some(fp1) => {
+                    if fp1 > fp0 + 15u64 {
+                        let fsec = raw[(fp0 + 15u64)..fp1].clone()
+                        let items = fsec.split("{\"name\":\"")
+                        let fi: u64 = 1u64
+                        while fi < items.len() {
+                            let item = items[fi]
+                            match find_str_opt(item, "\"params\":[") {
+                                .Some(_pp) => {
+                                    let fn_name = match find_str_opt(item, "\"") {
+                                        .Some(q) => item[0u64..q].clone()
+                                        .None => ""
+                                    }
+                                    let addr_s = json_extract_str_after(item, "\"addr\":\"")
+                                    let ret_s = json_extract_str_after(item, "\"ret\":\"")
+                                    match parse_addr_u64(addr_s) {
+                                        .Some(addr) => {
+                                            let has_sig = false
+                                            let oi: u64 = 0u64
+                                            while oi < ov.entries.len() {
+                                                if ov.entries[oi].addr == addr && !ov.entries[oi].signature.is_empty() {
+                                                    has_sig = true; break
+                                                }
+                                                oi = oi + 1u64
+                                            }
+                                            if !has_sig && !fn_name.is_empty() && !ret_s.is_empty() {
+                                                let sb = std.bytes.Bytes.with_capacity(128u64)
+                                                sb.push_str(ret_s)
+                                                sb.push_byte(32u8)
+                                                sb.push_str(fn_name)
+                                                sb.push_byte(40u8)
+                                                let p_cnt: u64 = 0u64
+                                                let pk = fi + 1u64
+                                                while pk < items.len() {
+                                                    let pitem = items[pk]
+                                                    if pitem.contains("\"params\":[") { break }
+                                                    let pname = match find_str_opt(pitem, "\"") {
+                                                        .Some(q) => pitem[0u64..q].clone()
+                                                        .None => ""
+                                                    }
+                                                    let ptype = json_extract_str_after(pitem, "\"type\":\"")
+                                                    if !ptype.is_empty() {
+                                                        if p_cnt > 0u64 { sb.push_str(", ") }
+                                                        sb.push_str(ptype)
+                                                        if !pname.is_empty() {
+                                                            if !ptype.ends_with("*") { sb.push_byte(32u8) }
+                                                            sb.push_str(pname)
+                                                        }
+                                                        p_cnt = p_cnt + 1u64
+                                                    }
+                                                    if pitem.contains("]}") { break }
+                                                    pk = pk + 1u64
+                                                }
+                                                if p_cnt == 0u64 { sb.push_str("void") }
+                                                sb.push_byte(41u8)
+                                                let sig_str = try { sb.to_str()? } catch { _ => "" }
+                                                if !sig_str.is_empty() {
+                                                    overlay_upsert(mut ov, addr, "", "", sig_str)
+                                                }
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                                .None => {}
+                            }
+                            fi = fi + 1u64
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn extract_rtti_vtables_json(bin: LoadedBinary) -> str needs { BdNative } {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{\"vtables\":[")
+    let v_cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bin.sym_descs.len() {
+        let sd = bin.sym_descs[i]
+        let bv = bin.str_blob.view_of()
+        if sd.name_off.to_u64() <= bv.len() && sd.name_len.to_u64() <= bv.len() - sd.name_off.to_u64() {
+            let nm = try { std.text.from_utf8_slice(bv[sd.name_off.to_u64()..(sd.name_off.to_u64() + sd.name_len.to_u64())])? } catch { _ => "" }
+            if nm.starts_with("_ZTV") || nm.starts_with("_ZTI") {
+                let dm = demangle_name(nm)
+                let kind = if nm.starts_with("_ZTV") { "vtable" } else { "typeinfo" }
+                if v_cnt > 0u64 { b.push_byte(44u8) }
+                b.push_str("{\"kind\":\"")
+                b.push_str(kind)
+                b.push_str("\",\"addr\":\"")
+                b.push_str(hex_u64(sd.vaddr))
+                b.push_str("\",\"raw\":")
+                b.push_str(std.json.encode<str>(nm))
+                b.push_str(",\"demangled\":")
+                b.push_str(std.json.encode<str>(dm))
+                b.push_str(",\"slots\":[")
+                if nm.starts_with("_ZTV") {
+                    let sbytes = read_vaddr_bytes(bin, sd.vaddr + 16u64, 64u64)
+                    let sbv: [u8] = sbytes
+                    let sc: u64 = 0u64
+                    let off: u64 = 0u64
+                    while off + 8u64 <= sbv.len() && sc < 8u64 {
+                        let fn_ptr = std.bytes.load_u64_le(sbv, off)
+                        if fn_ptr == 0u64 { break }
+                        if sc > 0u64 { b.push_byte(44u8) }
+                        b.push_str("\"")
+                        b.push_str(hex_u64(fn_ptr))
+                        b.push_str("\"")
+                        sc = sc + 1u64
+                        off = off + 8u64
+                    }
+                }
+                b.push_str("]}")
+                v_cnt = v_cnt + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    b.push_str("],\"count\":")
+    b.push_u64(v_cnt)
+    b.push_str("}\n")
+    try { b.to_str()? } catch { _ => "{\"vtables\":[],\"count\":0}\n" }
+}
+
+pub fn parse_pdb_file_json(path: str) -> str needs { std.sys.Fs, BdNative } {
+    let data = try { std.sys.Fs.read(path)? } catch { _ => return "{\"error\":\"read_failed\"}\n" }
+    let out_buf = Vec.filled<u8>(524288u64, 0u8)
+    let out_len: u64 = 0u64
+    let rc = BdNative.parse_pdb(data, mut out_buf, mut out_len)
+    if rc != 0i32 || out_len == 0u64 {
+        return "{\"error\":\"invalid_pdb\",\"code\":${std.text.show(rc)}}\n"
+    }
+    let ov: [u8] = out_buf
+    try { std.text.from_utf8_slice(ov[0u64..out_len])? } catch { _ => "{\"error\":\"utf8\"}\n" }
+}
+
+pub fn run_engine(
+    ctx_h: u64,
+    bin: LoadedBinary,
+    overlay: OverlayStore,
+    entry_vaddr: u64,
+    max_end: u64,
+    mode: i32,
+) -> (i32, str, BdStats) needs { BdNative } {
+    let blob_bytes = std.bytes.Bytes.with_capacity(bin.str_blob.len() + 512u64)
+    blob_bytes.push_bytes(bin.str_blob.view_of())
+    let (renames, comments, sigs) = overlay_pack(overlay, mut blob_bytes)
+    let (sdescs, fdescs) = overlay_pack_structs(overlay, mut blob_bytes)
+
+    let out_cap: u64 = 524288u64
+    let out_buf = Vec.filled<u8>(out_cap, 0u8)
+    let out_len: u64 = 0u64
+    let stats = empty_stats()
+
+    let rc = BdNative.run_desc_ex(
+        ctx_h,
+        bin.bytes,
+        blob_bytes.view_of(),
+        bin.arch,
+        bin.cc,
+        bin.seg_descs,
+        bin.sym_descs,
+        renames,
+        comments,
+        sigs,
+        sdescs,
+        fdescs,
+        entry_vaddr,
+        max_end,
+        mode,
+        mut out_buf,
+        mut out_len,
+        mut stats,
+    )
+    if rc != 0i32 || out_len == 0u64 {
+        return (rc, "", stats)
+    }
+    let bview: [u8] = out_buf
+    let text = try { std.text.from_utf8_slice(bview[0u64..out_len])? } catch { _ => "" }
+    (rc, text, stats)
+}

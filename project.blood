@@ -1,0 +1,203 @@
+namespace blooddec
+
+fn func_code_hash(bin: LoadedBinary, f: FuncInfo) -> (u64, u64) {
+    let take: u64 = if f.size > 0u64 && f.size <= 4096u64 { f.size } else { 64u64 }
+    let data = read_vaddr_bytes(bin, f.addr, take)
+    let dv: [u8] = data
+    (std.hash.fnv1a(dv), data.len())
+}
+
+pub fn diff_binaries_json(bin_a: LoadedBinary, ov_a: OverlayStore, bin_b: LoadedBinary, ov_b: OverlayStore) -> str {
+    let identical: u64 = 0u64
+    let modified: u64 = 0u64
+    let added: u64 = 0u64
+    let removed: u64 = 0u64
+
+    let matched_b = Vec.filled<bool>(bin_b.funcs.len(), false)
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("{\"a_blake3\":")
+    b.push_str(std.json.encode<str>(bin_a.blake3_hex))
+    b.push_str(",\"b_blake3\":")
+    b.push_str(std.json.encode<str>(bin_b.blake3_hex))
+    b.push_str(",\"changes\":[")
+    let emitted: u64 = 0u64
+
+    let ia: u64 = 0u64
+    while ia < bin_a.funcs.len() {
+        let fa = bin_a.funcs[ia]
+        let na = lookup_func_name(bin_a, ov_a, fa.addr)
+        let (ha, la) = func_code_hash(bin_a, fa)
+        let found_b: Option<u64> = .None
+
+        // Pass 1: exact name match (skip synthetic sub_ names unless unique)
+        if !na.is_empty() && !na.starts_with("sub_") {
+            let ib: u64 = 0u64
+            while ib < bin_b.funcs.len() {
+                if !matched_b[ib] {
+                    let nb = lookup_func_name(bin_b, ov_b, bin_b.funcs[ib].addr)
+                    if nb == na { found_b = .Some(ib); break }
+                }
+                ib = ib + 1u64
+            }
+        }
+        // Pass 2: exact code hash match (catches stripped renamed/relocated functions)
+        if found_b.is_none() && la >= 8u64 {
+            let ib: u64 = 0u64
+            while ib < bin_b.funcs.len() {
+                if !matched_b[ib] {
+                    let (hb, lb) = func_code_hash(bin_b, bin_b.funcs[ib])
+                    if hb == ha && lb == la { found_b = .Some(ib); break }
+                }
+                ib = ib + 1u64
+            }
+        }
+
+        match found_b {
+            .Some(ib) => {
+                matched_b[ib] = true
+                let fb = bin_b.funcs[ib]
+                let (hb, lb) = func_code_hash(bin_b, fb)
+                if ha == hb && la == lb {
+                    identical = identical + 1u64
+                } else {
+                    modified = modified + 1u64
+                    if emitted > 0u64 { b.push_byte(44u8) }
+                    b.push_str("{\"status\":\"modified\",\"name\":")
+                    b.push_str(std.json.encode<str>(na))
+                    b.push_str(",\"a_addr\":\"")
+                    b.push_str(hex_u64(fa.addr))
+                    b.push_str("\",\"b_addr\":\"")
+                    b.push_str(hex_u64(fb.addr))
+                    b.push_str("\",\"a_bytes\":")
+                    b.push_u64(la)
+                    b.push_str(",\"b_bytes\":")
+                    b.push_u64(lb)
+                    b.push_str("}")
+                    emitted = emitted + 1u64
+                }
+            }
+            .None => {
+                removed = removed + 1u64
+                if emitted > 0u64 { b.push_byte(44u8) }
+                b.push_str("{\"status\":\"removed\",\"name\":")
+                b.push_str(std.json.encode<str>(na))
+                b.push_str(",\"a_addr\":\"")
+                b.push_str(hex_u64(fa.addr))
+                b.push_str("\"}")
+                emitted = emitted + 1u64
+            }
+        }
+        ia = ia + 1u64
+    }
+
+    let ib: u64 = 0u64
+    while ib < bin_b.funcs.len() {
+        if !matched_b[ib] {
+            let fb = bin_b.funcs[ib]
+            let nb = lookup_func_name(bin_b, ov_b, fb.addr)
+            added = added + 1u64
+            if emitted > 0u64 { b.push_byte(44u8) }
+            b.push_str("{\"status\":\"added\",\"name\":")
+            b.push_str(std.json.encode<str>(nb))
+            b.push_str(",\"b_addr\":\"")
+            b.push_str(hex_u64(fb.addr))
+            b.push_str("\"}")
+            emitted = emitted + 1u64
+        }
+        ib = ib + 1u64
+    }
+
+    b.push_str("],\"summary\":{\"identical\":")
+    b.push_u64(identical)
+    b.push_str(",\"modified\":")
+    b.push_u64(modified)
+    b.push_str(",\"added\":")
+    b.push_u64(added)
+    b.push_str(",\"removed\":")
+    b.push_u64(removed)
+    b.push_str("}}\n")
+    try { b.to_str()? } catch { _ => "{}\n" }
+}
+
+pub fn export_c_project(
+    ctx_h: u64,
+    bin: LoadedBinary,
+    ov: OverlayStore,
+    out_dir: str,
+) -> (u64, u64) needs { std.sys.Fs, BdNative } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+
+    // 1. Emit types.h (overlay + auto-recovered DWARF structs)
+    let th = std.bytes.Bytes.with_capacity(2048u64)
+    th.push_str("#ifndef BLOODDEC_TYPES_H\n#define BLOODDEC_TYPES_H\n\n#include <stdint.h>\n#include <stddef.h>\n#include <string.h>\n\n")
+    let si: u64 = 0u64
+    while si < ov.structs.len() {
+        let st = ov.structs[si]
+        th.push_str("typedef struct ")
+        th.push_str(st.name)
+        th.push_str(" {\n")
+        let fi: u64 = 0u64
+        while fi < st.fields.len() {
+            let fl = st.fields[fi]
+            th.push_str("    ")
+            th.push_str(fl.field_type)
+            th.push_byte(32u8)
+            th.push_str(fl.name)
+            th.push_str("; // offset ")
+            th.push_u64(fl.offset.to_u64())
+            th.push_str("\n")
+            fi = fi + 1u64
+        }
+        th.push_str("} ")
+        th.push_str(st.name)
+        th.push_str(";\n\n")
+        si = si + 1u64
+    }
+    th.push_str("#endif\n")
+    let th_s = try { th.to_str()? } catch { _ => "" }
+    std.sys.Fs.write_atomic("${out_dir}/types.h", th_s)?
+
+    // 2. Emit per-function .c files + funcs.h + Makefile
+    let fh = std.bytes.Bytes.with_capacity(4096u64)
+    fh.push_str("#ifndef BLOODDEC_FUNCS_H\n#define BLOODDEC_FUNCS_H\n\n#include \"types.h\"\n\n")
+    let mk = std.bytes.Bytes.with_capacity(2048u64)
+    mk.push_str("# Generated by blooddec export-c\nCC ?= gcc\nCFLAGS ?= -O1 -w\nSRCS :=")
+
+    let ok_cnt: u64 = 0u64
+    let err_cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bin.funcs.len() {
+        let f = bin.funcs[i]
+        let end = if f.size > 0u64 { f.addr + f.size } else { 0u64 }
+        let (rc, text, _st) = run_engine(ctx_h, bin, ov, f.addr, end, MODE_C)
+        if rc == 0i32 && !text.is_empty() {
+            let fname = "fn_${hex_u64(f.addr)}.c"
+            let body = "#include \"funcs.h\"\n\n${text}"
+            std.sys.Fs.write_atomic("${out_dir}/${fname}", body)?
+            mk.push_str(" ${fname}")
+            // Record forward declaration from the first non-comment signature line
+            let lines = text.split("\n")
+            let li: u64 = 0u64
+            while li < lines.len() {
+                let ln = lines[li].trim()
+                if !ln.is_empty() && !ln.starts_with("//") && ln.ends_with("{") {
+                    let decl = ln[0u64..(ln.len() - 1u64)]
+                    fh.push_str("${decl.trim()};\n")
+                    break
+                }
+                li = li + 1u64
+            }
+            ok_cnt = ok_cnt + 1u64
+        } else {
+            err_cnt = err_cnt + 1u64
+        }
+        i = i + 1u64
+    }
+    fh.push_str("\n#endif\n")
+    mk.push_str("\n\n.PHONY: all check\nall:\n\t$(CC) $(CFLAGS) -c $(SRCS)\n\ncheck:\n\t$(CC) -fsyntax-only -w $(SRCS)\n")
+    let fh_s = try { fh.to_str()? } catch { _ => "" }
+    let mk_s = try { mk.to_str()? } catch { _ => "" }
+    std.sys.Fs.write_atomic("${out_dir}/funcs.h", fh_s)?
+    std.sys.Fs.write_atomic("${out_dir}/Makefile", mk_s)?
+    (ok_cnt, err_cnt)
+}

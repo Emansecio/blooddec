@@ -1,0 +1,48 @@
+# ARMv7/ARM32 SLEIGH specification for blooddec (decoder + P-code -> micro-IR)
+define endian = little;
+
+define token instr(32)
+    cond  = (28, 31)
+    opcls = (25, 27)
+    opc   = (21, 24)
+    sbit  = (20, 20)
+    rn    = (16, 19)
+    rd    = (12, 15)
+    rm    = (0, 3)
+    sh0   = (4, 11)
+    imm12 = (0, 11)
+    imm24 = (0, 23) signed
+    bop   = (24, 27)
+    bxopc = (4, 27)
+    lsu   = (20, 27)
+    mulhi = (20, 27)
+    mullo = (4, 7)
+;
+
+:nop                  is cond=0xE & opcls=0x1 & opc=0x9 & sbit=0 & rn=0 & rd=0xF & imm12=0 { }
+:bx    rm             is cond=0xE & bxopc=0x12FFF1 { goto rm; }
+:b     imm24          is bop=0xA { goto imm24; }
+:bl    imm24          is bop=0xB { call imm24; }
+:and   rd, rn, rm     is opcls=0x0 & opc=0x0 & sbit=0 & sh0=0 { rd = rn & rm; }
+:eor   rd, rn, rm     is opcls=0x0 & opc=0x1 & sbit=0 & sh0=0 { rd = rn ^ rm; }
+:sub   rd, rn, rm     is opcls=0x0 & opc=0x2 & sbit=0 & sh0=0 { rd = rn - rm; }
+:rsb   rd, rn, rm     is opcls=0x0 & opc=0x3 & sbit=0 & sh0=0 { rd = rm - rn; }
+:add   rd, rn, rm     is opcls=0x0 & opc=0x4 & sbit=0 & sh0=0 { rd = rn + rm; }
+:tst   rn, rm         is opcls=0x0 & opc=0x8 & sbit=1 & sh0=0 { tst rn, rm; }
+:cmp   rn, rm         is opcls=0x0 & opc=0xA & sbit=1 & sh0=0 { cmp rn, rm; }
+:orr   rd, rn, rm     is opcls=0x0 & opc=0xC & sbit=0 & sh0=0 { rd = rn | rm; }
+:mov   rd, rm         is opcls=0x0 & opc=0xD & sbit=0 & sh0=0 { rd = rm; }
+:bic   rd, rn, rm     is opcls=0x0 & opc=0xE & sbit=0 & sh0=0 { rd = rn & ~rm; }
+:mvn   rd, rm         is opcls=0x0 & opc=0xF & sbit=0 & sh0=0 { rd = ~rm; }
+:mul   rn, rm, rd     is mulhi=0x00 & mullo=0x9 { rn = rm * rd; }
+:and_imm rd, rn, imm12 is opcls=0x1 & opc=0x0 & sbit=0 { rd = rn & imm12; }
+:eor_imm rd, rn, imm12 is opcls=0x1 & opc=0x1 & sbit=0 { rd = rn ^ imm12; }
+:sub_imm rd, rn, imm12 is opcls=0x1 & opc=0x2 & sbit=0 { rd = rn - imm12; }
+:add_imm rd, rn, imm12 is opcls=0x1 & opc=0x4 & sbit=0 { rd = rn + imm12; }
+:cmp_imm rn, imm12     is opcls=0x1 & opc=0xA & sbit=1 { cmp rn, imm12; }
+:orr_imm rd, rn, imm12 is opcls=0x1 & opc=0xC & sbit=0 { rd = rn | imm12; }
+:mov_imm rd, imm12     is opcls=0x1 & opc=0xD & sbit=0 { rd = imm12; }
+:str   rd, imm12(rn)   is lsu=0x58 { *[ram]:4 (rn + imm12) = rd; }
+:ldr   rd, imm12(rn)   is lsu=0x59 { rd = *[ram]:4 (rn + imm12); }
+:strb  rd, imm12(rn)   is lsu=0x5C { *[ram]:1 (rn + imm12) = rd; }
+:ldrb  rd, imm12(rn)   is lsu=0x5D { rd = *[ram]:1 (rn + imm12); }
