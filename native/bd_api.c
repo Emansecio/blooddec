@@ -268,6 +268,10 @@ typedef struct batch_job {
     const uint64_t *ends;
     const uint32_t *order;
     size_t n_funcs;
+    size_t big_n;
+    uint32_t max_big;
+    _Alignas(64) _Atomic size_t next_big;
+    _Alignas(64) _Atomic uint32_t big_slots_taken;
     _Alignas(64) _Atomic size_t next_idx;
     _Alignas(64) const char *out_dir;
     size_t out_dir_len;
@@ -279,6 +283,48 @@ typedef struct worker_arg {
     bd_batch_stats_c local;
 } worker_arg;
 
+static void batch_run_one(bd_ctx *ctx, bd_strbuf *sb, batch_job *job, size_t pos, bd_batch_stats_c *local) {
+    size_t idx = job->order ? (size_t)job->order[pos] : pos;
+    uint64_t entry = job->entries[idx];
+    uint64_t max_end = job->ends ? job->ends[idx] : 0;
+
+    bd_status st = bd_analyze_func_ex(ctx, &job->img, entry, max_end, 1, 1, 0);
+    if (st != BD_OK) {
+        local->funcs_err++;
+        return;
+    }
+    bd_sb_reset(sb);
+    const char *body_ptr = NULL;
+    size_t body_len = 0;
+    size_t total_len = bd_emit_c_split(ctx, &job->img, sb, 1, &body_ptr, &body_len);
+
+    local->funcs_ok++;
+    local->total_insts += ctx->func.n_insts;
+    local->total_bbs += ctx->func.n_bbs;
+    local->total_ops_raw += ctx->func.ops_raw;
+    local->total_ops_live += ctx->func.ops_live;
+    local->total_code_bytes += ctx->func.code_bytes;
+    local->total_out_bytes += total_len;
+
+    if (job->out_dir && job->out_dir_len > 0) {
+        char path[1024];
+        int pl = snprintf(path, sizeof(path), "%.*s/sub_%llx.c",
+                          (int)job->out_dir_len, job->out_dir, (unsigned long long)entry);
+        if (pl > 0 && (size_t)pl < sizeof(path)) {
+            FILE *fp = fopen(path, "wb");
+            if (fp) {
+                if (sb->len > 0) fwrite(sb->data, 1, sb->len, fp);
+                if (body_len > 0) fwrite(body_ptr, 1, body_len, fp);
+                fwrite("}\n", 1, 2, fp);
+                fclose(fp);
+            }
+        }
+    }
+    if (!ctx->skip_pool_trim && sb->cap > 32u * 1024u) {
+        bd_sb_shrink_if_large(sb, 32u * 1024u, 8u * 1024u);
+    }
+}
+
 static void *batch_worker(void *ptr) {
     worker_arg *wa = (worker_arg *)ptr;
     batch_job *job = wa->job;
@@ -289,47 +335,35 @@ static void *batch_worker(void *ptr) {
     bd_strbuf sb;
     bd_sb_init_heap(&sb, 4u * 1024u);
 
+    // At most max_big workers drain the largest functions consecutively so
+    // only 1-2 glibc thread arenas expand concurrently (cuts mprotect + 4T RSS).
+    if (job->big_n > 0) {
+        uint32_t slot = atomic_fetch_add_explicit(&job->big_slots_taken, 1, memory_order_relaxed);
+        if (slot < job->max_big) {
+            ctx->skip_pool_trim = 1;
+            for (;;) {
+                size_t pos = atomic_fetch_add_explicit(&job->next_big, 1, memory_order_relaxed);
+                if (pos >= job->big_n) break;
+                batch_run_one(ctx, &sb, job, pos, &wa->local);
+            }
+            ctx->skip_pool_trim = 0;
+            bd_func_reset_keep_pools(ctx);
+            if (sb.cap > 32u * 1024u) bd_sb_shrink_if_large(&sb, 32u * 1024u, 8u * 1024u);
+        }
+    }
+
     for (;;) {
         size_t pos = atomic_fetch_add_explicit(&job->next_idx, 1, memory_order_relaxed);
         if (pos >= job->n_funcs) break;
-        size_t idx = job->order ? (size_t)job->order[pos] : pos;
-        uint64_t entry = job->entries[idx];
-        uint64_t max_end = job->ends ? job->ends[idx] : 0;
+        batch_run_one(ctx, &sb, job, pos, &wa->local);
+    }
 
-        bd_status st = bd_analyze_func_ex(ctx, &job->img, entry, max_end, 1, 1, 0);
-        if (st != BD_OK) {
-            wa->local.funcs_err++;
-            continue;
-        }
-        bd_sb_reset(&sb);
-        const char *body_ptr = NULL;
-        size_t body_len = 0;
-        size_t total_len = bd_emit_c_split(ctx, &job->img, &sb, 1, &body_ptr, &body_len);
-
-        wa->local.funcs_ok++;
-        wa->local.total_insts += ctx->func.n_insts;
-        wa->local.total_bbs += ctx->func.n_bbs;
-        wa->local.total_ops_raw += ctx->func.ops_raw;
-        wa->local.total_ops_live += ctx->func.ops_live;
-        wa->local.total_code_bytes += ctx->func.code_bytes;
-        wa->local.total_out_bytes += total_len;
-
-        if (job->out_dir && job->out_dir_len > 0) {
-            char path[1024];
-            int pl = snprintf(path, sizeof(path), "%.*s/sub_%llx.c",
-                              (int)job->out_dir_len, job->out_dir, (unsigned long long)entry);
-            if (pl > 0 && (size_t)pl < sizeof(path)) {
-                FILE *fp = fopen(path, "wb");
-                if (fp) {
-                    if (sb.len > 0) fwrite(sb.data, 1, sb.len, fp);
-                    if (body_len > 0) fwrite(body_ptr, 1, body_len, fp);
-                    fwrite("}\n", 1, 2, fp);
-                    fclose(fp);
-                }
-            }
-        }
-        if (sb.cap > 32u * 1024u) {
-            bd_sb_shrink_if_large(&sb, 32u * 1024u, 8u * 1024u);
+    // Work-steal any unfinished monster functions if the normal queue drained first.
+    if (job->big_n > 0) {
+        for (;;) {
+            size_t pos = atomic_fetch_add_explicit(&job->next_big, 1, memory_order_relaxed);
+            if (pos >= job->big_n) break;
+            batch_run_one(ctx, &sb, job, pos, &wa->local);
         }
     }
 
@@ -364,15 +398,18 @@ int32_t bd_api_batch_decompile(
     job.entries = entries;
     job.ends = ends;
     job.n_funcs = n_funcs;
+    atomic_init(&job.next_big, 0);
+    atomic_init(&job.big_slots_taken, 0);
     atomic_init(&job.next_idx, 0);
     job.out_dir = out_dir;
     job.out_dir_len = out_dir_len;
 
     uint64_t t0 = now_ns();
     uint32_t *order_buf = NULL;
-    // Hybrid TOP128_LPT for large parallel batches (>500 funcs):
-    // dispatch the 128 largest known-size functions first to kill tail latency,
-    // then keep the rest in ascending address order for L1i/L2 spatial locality.
+    // Hybrid Big-Slot LPT for large parallel batches (>500 funcs):
+    // cap concurrent monster-sized functions (>= 8 KiB, up to 32) to 1-4 dedicated
+    // workers that reuse warmed arenas, while remaining workers scan ascending
+    // address order for L1i/L2 locality and minimal peak RSS.
     if (threads > 1 && n_funcs > 500 && ends != NULL && n_funcs <= (size_t)UINT32_MAX) {
         lpt_item *items = (lpt_item *)malloc(n_funcs * sizeof(lpt_item));
         order_buf = (uint32_t *)malloc(n_funcs * sizeof(uint32_t));
@@ -384,11 +421,16 @@ int32_t bd_api_batch_decompile(
                 items[i].pad = 0;
             }
             qsort(items, n_funcs, sizeof(lpt_item), cmp_lpt_desc);
+            size_t big_n = 0;
+            while (big_n < n_funcs && big_n < 32u && items[big_n].sz >= 8192u) big_n++;
             for (size_t i = 0; i < n_funcs; i++) order_buf[i] = items[i].idx;
-            if (n_funcs > 128u) {
-                qsort(order_buf + 128u, n_funcs - 128u, sizeof(uint32_t), cmp_u32_asc);
+            if (n_funcs > big_n) {
+                qsort(order_buf + big_n, n_funcs - big_n, sizeof(uint32_t), cmp_u32_asc);
             }
             job.order = order_buf;
+            job.big_n = big_n;
+            job.max_big = (big_n > 0) ? (threads >= 8u ? 4u : (threads >= 4u ? 2u : 1u)) : 0u;
+            atomic_init(&job.next_idx, big_n);
         }
         free(items);
     }

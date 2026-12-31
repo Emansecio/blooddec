@@ -249,6 +249,123 @@ int main(void) {
     printf("BATCH 64x4 threads: wall=%.2f us (%.0f funcs/sec)\n",
            bs.wall_ns / 1000.0, 64.0 / (bs.wall_ns / 1e9));
 
+    // Regression: AArch64 packed 4th operand (MADD/MSUB/UBFM) with sizeof(bd_inst) == 64
+    {
+        uint32_t a64_madd = 0x9B020C20u; // madd x0, x1, x2, x3
+        uint32_t a64_msub = 0x9B028C20u; // msub x0, x1, x2, x3
+        uint32_t a64_ubfm = 0xD3443C20u; // ubfm x0, x1, #4, #15
+        uint32_t a64_ret  = 0xD65F03C0u;
+        bd_inst ins;
+        char fbuf[128];
+        bd_strbuf fsb;
+        assert(bd_a64_decode_one((const uint8_t *)&a64_madd, 4, 0x1000, &ins) && ins.mn == BD_MN_MADD);
+        bd_sb_init_fixed(&fsb, fbuf, sizeof(fbuf));
+        bd_a64_format_inst(&ins, NULL, &fsb, 0);
+        assert(strcmp(fsb.data, "madd x0, x1, x2, x3") == 0);
+
+        assert(bd_a64_decode_one((const uint8_t *)&a64_msub, 4, 0x1004, &ins) && ins.mn == BD_MN_MADD);
+        bd_sb_reset(&fsb);
+        bd_a64_format_inst(&ins, NULL, &fsb, 0);
+        assert(strcmp(fsb.data, "msub x0, x1, x2, x3") == 0);
+
+        assert(bd_a64_decode_one((const uint8_t *)&a64_ubfm, 4, 0x1008, &ins) && ins.mn == BD_MN_UBFM);
+        bd_sb_reset(&fsb);
+        bd_a64_format_inst(&ins, NULL, &fsb, 0);
+        assert(strcmp(fsb.data, "ubfm x0, x1, 0x4, 0xf") == 0);
+
+        uint32_t a64_fn[3] = { a64_madd, a64_msub, a64_ret };
+        bd_mem_seg aseg = { 0x401000, sizeof(a64_fn), (const uint8_t *)a64_fn, 5, 0 };
+        uint64_t aolen = 0;
+        assert(bd_api_run_single(ctx, (const uint8_t *)a64_fn, sizeof(a64_fn), BD_ARCH_AARCH64, BD_CC_AAPCS64,
+                                 &aseg, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                                 0x401000, 0x401000 + sizeof(a64_fn), 0, out, sizeof(out), &aolen, &st) == BD_OK);
+        assert(strstr((const char *)out, "arg3") != NULL);
+        printf("AARCH64 PACKED-OP4 REGRESSION (sizeof bd_inst=%zu): OK!\n", sizeof(bd_inst));
+    }
+
+    // Regression: bd_sb_u64 (DIGITS2) & bd_sb_hex (clzll) boundary values
+    {
+        char nbuf[64];
+        bd_strbuf nsb;
+        bd_sb_init_fixed(&nsb, nbuf, sizeof(nbuf));
+        bd_sb_u64(&nsb, 0, 0); assert(strcmp(nsb.data, "0") == 0);
+        bd_sb_reset(&nsb); bd_sb_u64(&nsb, 9, 0); assert(strcmp(nsb.data, "9") == 0);
+        bd_sb_reset(&nsb); bd_sb_u64(&nsb, 10, 0); assert(strcmp(nsb.data, "10") == 0);
+        bd_sb_reset(&nsb); bd_sb_u64(&nsb, 99, 0); assert(strcmp(nsb.data, "99") == 0);
+        bd_sb_reset(&nsb); bd_sb_u64(&nsb, 100, 0); assert(strcmp(nsb.data, "100") == 0);
+        bd_sb_reset(&nsb); bd_sb_u64(&nsb, 1234567890123456789ull, 0); assert(strcmp(nsb.data, "1234567890123456789") == 0);
+        bd_sb_reset(&nsb); bd_sb_u64(&nsb, UINT64_MAX, 0); assert(strcmp(nsb.data, "18446744073709551615") == 0);
+        bd_sb_reset(&nsb); bd_sb_hex(&nsb, 0, 0); assert(strcmp(nsb.data, "0x0") == 0);
+        bd_sb_reset(&nsb); bd_sb_hex(&nsb, 0x1, 0); assert(strcmp(nsb.data, "0x1") == 0);
+        bd_sb_reset(&nsb); bd_sb_hex(&nsb, 0xf, 0); assert(strcmp(nsb.data, "0xf") == 0);
+        bd_sb_reset(&nsb); bd_sb_hex(&nsb, 0x10, 0); assert(strcmp(nsb.data, "0x10") == 0);
+        bd_sb_reset(&nsb); bd_sb_hex(&nsb, UINT64_MAX, 0); assert(strcmp(nsb.data, "0xffffffffffffffff") == 0);
+        printf("STRBUF U64/HEX BOUNDARY REGRESSION: OK!\n");
+    }
+
+    // Regression: Big-Slot LPT batch scheduler (>500 funcs with mixed >=8KiB ends)
+    {
+        uint64_t bent[520], bend[520];
+        for (int i = 0; i < 520; i++) {
+            bent[i] = 0x401000;
+            bend[i] = 0x401000 + (i < 6 ? 16384u : sizeof(FN_SUM));
+        }
+        bd_batch_stats_c bbs;
+        int32_t rc = bd_api_batch_decompile(BD_ARCH_X86_64, BD_CC_SYSV_AMD64, 4, &seg, 1, NULL, 0, bent, bend, 520, NULL, 0, &bbs);
+        assert(rc == BD_OK && bbs.funcs_ok == 520 && bbs.funcs_err == 0);
+        printf("BIG-SLOT LPT 520x4 REGRESSION: OK! (wall=%.2f us)\n", bbs.wall_ns / 1000.0);
+    }
+
+    // Regression: dead PHI on RDX/RCX inside idiv loop must not leak phantom arg2/arg3 params
+    {
+        static const uint8_t FN_IDIV_LOOP[] = {
+            0x85, 0xf6,             // test esi, esi
+            0x74, 0x0d,             // je done (0x11 - 0x04 = 0x0d)
+            0x89, 0xf8,             // loop: mov eax, edi
+            0x99,                   // cdq
+            0xf7, 0xfe,             // idiv esi
+            0x89, 0xf7,             // mov edi, esi
+            0x89, 0xd6,             // mov esi, edx
+            0x85, 0xf6,             // test esi, esi
+            0x75, 0xf3,             // jne loop
+            0x89, 0xf8,             // done: mov eax, edi
+            0xc3                    // ret
+        };
+        bd_mem_seg iseg = { 0x401000, sizeof(FN_IDIV_LOOP), FN_IDIV_LOOP, 5, 0 };
+        uint64_t iolen = 0;
+        assert(bd_api_run_single(ctx, FN_IDIV_LOOP, sizeof(FN_IDIV_LOOP), BD_ARCH_X86_64, BD_CC_SYSV_AMD64,
+                                 &iseg, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                                 0x401000, 0x401000 + sizeof(FN_IDIV_LOOP), 0, out, sizeof(out), &iolen, &st) == BD_OK);
+        assert(st.n_params == 2);
+        assert(strstr((const char *)out, "arg2") == NULL && strstr((const char *)out, "arg3") == NULL);
+        printf("DEAD-PHI PHANTOM-PARAM REGRESSION (n_params=%u): OK!\n", st.n_params);
+    }
+
+    // Regression: single-use load expression must be materialized before intervening stack store
+    {
+        // mov [rsp-8], edi; mov [rsp-4], esi; mov eax, [rsp-8]; add eax, [rsp-4];
+        // mov ecx, [rsp-4]; mov [rsp-8], ecx; mov [rsp-4], eax; mov eax, [rsp-4]; ret
+        static const uint8_t FN_SLOT_SWAP[] = {
+            0x89, 0x7c, 0x24, 0xf8, // mov [rsp-8], edi
+            0x89, 0x74, 0x24, 0xfc, // mov [rsp-4], esi
+            0x8b, 0x44, 0x24, 0xf8, // mov eax, [rsp-8]
+            0x03, 0x44, 0x24, 0xfc, // add eax, [rsp-4]
+            0x8b, 0x4c, 0x24, 0xfc, // mov ecx, [rsp-4]
+            0x89, 0x4c, 0x24, 0xf8, // mov [rsp-8], ecx  (clobbers [rsp-8]!)
+            0x89, 0x44, 0x24, 0xfc, // mov [rsp-4], eax  (must use pre-clobber sum!)
+            0x8b, 0x44, 0x24, 0xfc, // mov eax, [rsp-4]
+            0xc3                    // ret
+        };
+        bd_mem_seg sseg = { 0x401000, sizeof(FN_SLOT_SWAP), FN_SLOT_SWAP, 5, 0 };
+        uint64_t solen = 0;
+        assert(bd_api_run_single(ctx, FN_SLOT_SWAP, sizeof(FN_SLOT_SWAP), BD_ARCH_X86_64, BD_CC_SYSV_AMD64,
+                                 &sseg, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                                 0x401000, 0x401000 + sizeof(FN_SLOT_SWAP), 0, out, sizeof(out), &solen, &st) == BD_OK);
+        // Either forwarded cleanly to arg0 + arg1 OR materialized into v0 before local_8 store.
+        assert(strstr((const char *)out, "local_8 = local_4;\n    local_4 = local_8") == NULL);
+        printf("LOAD-ACROSS-STORE REGRESSION: OK!\n");
+    }
+
     bd_api_ctx_free(ctx);
     printf("ALL NATIVE TESTS PASSED!\n");
     return 0;

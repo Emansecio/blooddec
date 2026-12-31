@@ -440,6 +440,8 @@ void bd_assign_vars_and_types(bd_ctx *ctx) {
     int any_param = 0;
     uint8_t ret_sz = 0;
     int has_ret = 0;
+    int has_load = 0;
+    int has_mem_clobber = 0;
 
     // O(n_ops) single pass: discover params, return size, AND live stack slots
     // reusing ctx->slot_ht_idx directly (zero arena hash rebuild!)
@@ -463,11 +465,15 @@ void bd_assign_vars_and_types(bd_ctx *ctx) {
     const bd_val *vals = f->vals;
     uint32_t no = f->n_ops, nv = f->n_vals;
     const uint32_t *ap = f->arg_pool;
+    int use_exact_uses = (f->opt_iters > 0);
 
     for (uint32_t i = 0; i < no; i++) {
         const bd_op *op = &ops[i];
         if (op->flags & BD_OP_DEAD) continue;
         uint8_t kind = op->kind;
+        if (kind == BD_IR_LOAD) has_load = 1;
+        else if (kind == BD_IR_STORE || kind == BD_IR_CALL || kind == BD_IR_CALLIND ||
+                 kind == BD_IR_SYSCALL || kind == BD_IR_MEMCPY || kind == BD_IR_MEMSET) has_mem_clobber = 1;
         if (kind == BD_IR_RET && op->in[0] != BD_VAL_NONE) {
             has_ret = 1;
             if (vals[op->in[0]].size > ret_sz) ret_sz = vals[op->in[0]].size;
@@ -499,40 +505,42 @@ void bd_assign_vars_and_types(bd_ctx *ctx) {
                 }
             }
         }
-        uint32_t nin = op->n_in;
-        if (nin > 0) {
-            uint32_t v0 = op->in[0];
-            if (v0 < nv && (vals[v0].flags & BD_VAL_PARAM)) {
-                any_param = 1;
-                uint32_t px = (uint32_t)vals[v0].param_idx + 1u;
-                if (px > max_param_used) max_param_used = px;
-            }
-            if (nin > 1) {
-                uint32_t v1 = op->in[1];
-                if (v1 < nv && (vals[v1].flags & BD_VAL_PARAM)) {
+        if (!use_exact_uses) {
+            uint32_t nin = op->n_in;
+            if (nin > 0) {
+                uint32_t v0 = op->in[0];
+                if (v0 < nv && (vals[v0].flags & BD_VAL_PARAM)) {
                     any_param = 1;
-                    uint32_t px = (uint32_t)vals[v1].param_idx + 1u;
+                    uint32_t px = (uint32_t)vals[v0].param_idx + 1u;
                     if (px > max_param_used) max_param_used = px;
                 }
-                if (nin > 2) {
-                    uint32_t v2 = op->in[2];
-                    if (v2 < nv && (vals[v2].flags & BD_VAL_PARAM)) {
+                if (nin > 1) {
+                    uint32_t v1 = op->in[1];
+                    if (v1 < nv && (vals[v1].flags & BD_VAL_PARAM)) {
                         any_param = 1;
-                        uint32_t px = (uint32_t)vals[v2].param_idx + 1u;
+                        uint32_t px = (uint32_t)vals[v1].param_idx + 1u;
                         if (px > max_param_used) max_param_used = px;
+                    }
+                    if (nin > 2) {
+                        uint32_t v2 = op->in[2];
+                        if (v2 < nv && (vals[v2].flags & BD_VAL_PARAM)) {
+                            any_param = 1;
+                            uint32_t px = (uint32_t)vals[v2].param_idx + 1u;
+                            if (px > max_param_used) max_param_used = px;
+                        }
                     }
                 }
             }
-        }
-        uint32_t ac = op->arg_count;
-        if (ac > 0 && ap) {
-            const uint32_t *p = ap + op->arg_start;
-            for (uint32_t k = 0; k < ac; k++) {
-                uint32_t v = p[k];
-                if (v < nv && (vals[v].flags & BD_VAL_PARAM)) {
-                    any_param = 1;
-                    uint32_t px = (uint32_t)vals[v].param_idx + 1u;
-                    if (px > max_param_used) max_param_used = px;
+            uint32_t ac = op->arg_count;
+            if (ac > 0 && ap) {
+                const uint32_t *p = ap + op->arg_start;
+                for (uint32_t k = 0; k < ac; k++) {
+                    uint32_t v = p[k];
+                    if (v < nv && (vals[v].flags & BD_VAL_PARAM)) {
+                        any_param = 1;
+                        uint32_t px = (uint32_t)vals[v].param_idx + 1u;
+                        if (px > max_param_used) max_param_used = px;
+                    }
                 }
             }
         }
@@ -540,25 +548,47 @@ void bd_assign_vars_and_types(bd_ctx *ctx) {
 
     f->has_return_val = (uint8_t)has_ret;
     f->ret_size = has_ret ? (ret_sz ? ret_sz : 8) : 0;
-    f->n_params = any_param ? max_param_used : 0;
 
     char nm[32];
+    uint32_t param_vals_stk[16];
+    uint32_t *param_vals = param_vals_stk;
+    uint32_t n_pv = 0, pv_cap = 16u;
     bd_val *wvals = f->vals;
     for (uint32_t i = 0; i < nv; i++) {
         bd_val *v = &wvals[i];
         uint8_t fl = v->flags;
         if (fl & BD_VAL_PARAM) {
-            if (v->param_idx < f->n_params) {
-                size_t nl = fmt_prefix_u32(nm, "arg", 3, (uint32_t)v->param_idx);
-                v->var_id = add_var(ctx, i, 0, v->size, 1, 0, v->param_idx, nm, nl);
-                v->type_id = ty_u64;
+            if (use_exact_uses && v->use_count > 0) {
+                any_param = 1;
+                uint32_t px = (uint32_t)v->param_idx + 1u;
+                if (px > max_param_used) max_param_used = px;
             }
+            if (n_pv >= pv_cap) {
+                uint32_t nc = pv_cap * 2u;
+                uint32_t *np = (uint32_t *)bd_arena_alloc(&ctx->arena, (size_t)nc * sizeof(uint32_t), 4);
+                if (np) {
+                    memcpy(np, param_vals, (size_t)n_pv * sizeof(uint32_t));
+                    param_vals = np;
+                    pv_cap = nc;
+                }
+            }
+            if (n_pv < pv_cap) param_vals[n_pv++] = i;
+            v->type_id = ty_u64;
         } else if (fl & (BD_VAL_GLOBAL_PTR | BD_VAL_STACK_PTR)) {
             v->type_id = ty_ptr;
         } else if (v->size == 4) {
             v->type_id = ty_i32;
         } else {
             v->type_id = ty_u64;
+        }
+    }
+    f->n_params = any_param ? max_param_used : 0;
+    for (uint32_t k = 0; k < n_pv; k++) {
+        uint32_t vi = param_vals[k];
+        bd_val *v = &wvals[vi];
+        if (v->param_idx < f->n_params) {
+            size_t nl = fmt_prefix_u32(nm, "arg", 3, (uint32_t)v->param_idx);
+            v->var_id = add_var(ctx, vi, 0, v->size, 1, 0, v->param_idx, nm, nl);
         }
     }
 
@@ -572,6 +602,68 @@ void bd_assign_vars_and_types(bd_ctx *ctx) {
         }
     }
 
+    // Prevent inlining any LOAD-derived expression past an intervening STORE/CALL/MEMCPY/MEMSET
+    // or basic block boundary (fixes stale stack/memory reads when single-use loads cross writes).
+    if (has_load && has_mem_clobber && nv > 0) {
+        uint32_t ep_stk[256];
+        bd_arena_mark mk = bd_arena_save(&ctx->arena);
+        int on_arena = (nv > 256u);
+        uint32_t *val_ep = on_arena
+                         ? (uint32_t *)bd_arena_alloc(&ctx->arena, (size_t)nv * sizeof(uint32_t), 4)
+                         : ep_stk;
+        if (val_ep) {
+            memset(val_ep, 0xFF, (size_t)nv * sizeof(uint32_t));
+            uint32_t cur_ep = 0;
+            for (uint32_t b = 0; b < f->n_bbs; b++) {
+                const bd_bb *bb = &f->bbs[b];
+                cur_ep++;
+                const uint32_t *bops = bb->ops;
+                uint32_t bop_cnt = bb->op_count;
+                for (uint32_t j = 0; j < bop_cnt; j++) {
+                    const bd_op *op = &ops[bops[j]];
+                    if (op->flags & BD_OP_DEAD) continue;
+                    uint8_t k = op->kind;
+                    if (k == BD_IR_ARG_IN || k == BD_IR_PHI) continue;
+                    uint32_t min_ep = UINT32_MAX;
+                    uint32_t nin = op->n_in;
+                    for (uint32_t ii = 0; ii < nin; ii++) {
+                        uint32_t iv = op->in[ii];
+                        if (iv >= nv) continue;
+                        uint32_t iep = val_ep[iv];
+                        if (iep < cur_ep) wvals[iv].flags |= BD_VAL_NO_INLINE;
+                        else if (iep < min_ep) min_ep = iep;
+                    }
+                    uint32_t ac = op->arg_count;
+                    if (ac > 0 && ap) {
+                        const uint32_t *p = ap + op->arg_start;
+                        for (uint32_t ii = 0; ii < ac; ii++) {
+                            uint32_t iv = p[ii];
+                            if (iv >= nv) continue;
+                            uint32_t iep = val_ep[iv];
+                            if (iep < cur_ep) wvals[iv].flags |= BD_VAL_NO_INLINE;
+                            else if (iep < min_ep) min_ep = iep;
+                        }
+                    }
+                    if (k == BD_IR_LOAD && op->out < nv) {
+                        val_ep[op->out] = cur_ep;
+                    } else if (k == BD_IR_STORE || k == BD_IR_CALL || k == BD_IR_CALLIND ||
+                               k == BD_IR_SYSCALL || k == BD_IR_MEMCPY || k == BD_IR_MEMSET) {
+                        cur_ep++;
+                    } else if (op->out < nv) {
+                        val_ep[op->out] = min_ep;
+                    }
+                }
+                if (f->has_phis) {
+                    for (uint32_t kk = 0; kk < bb->n_phi_copies; kk++) {
+                        uint32_t sv = bb->phi_src[kk];
+                        if (sv < nv && val_ep[sv] < cur_ep) wvals[sv].flags |= BD_VAL_NO_INLINE;
+                    }
+                }
+            }
+        }
+        if (on_arena) bd_arena_restore(&ctx->arena, mk);
+    }
+
     uint32_t tmp_idx = 0;
     for (uint32_t i = 0; i < no; i++) {
         const bd_op *op = &ops[i];
@@ -583,8 +675,8 @@ void bd_assign_vars_and_types(bd_ctx *ctx) {
         uint8_t k = op->kind;
         int needs_var = (k == BD_IR_PHI) || (k == BD_IR_CALL) ||
                         (k == BD_IR_CALLIND) || (k == BD_IR_SYSCALL) ||
-                        (v->use_count > 1);
-        if (k == BD_IR_COPY && v->use_count <= 2) needs_var = 0;
+                        (v->use_count > 1) || ((v->flags & BD_VAL_NO_INLINE) != 0);
+        if (k == BD_IR_COPY && v->use_count <= 2 && !(v->flags & BD_VAL_NO_INLINE)) needs_var = 0;
         if (needs_var) {
             size_t nl = fmt_prefix_u32(nm, "v", 1, tmp_idx++);
             v->var_id = add_var(ctx, op->out, 0, v->size, 0, 0, 0, nm, nl);

@@ -13,12 +13,13 @@ static int cmp_u64(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-static uint32_t find_bb_by_addr(const bd_func *f, uint64_t addr) {
-    uint32_t lo = 0, hi = f->n_bbs;
+static inline uint32_t find_bb_by_addr(const uint64_t *bb_addrs, uint32_t n_bbs, uint64_t addr) {
+    uint32_t lo = 0, hi = n_bbs;
     while (lo < hi) {
         uint32_t mid = lo + ((hi - lo) >> 1);
-        if (f->bbs[mid].start_vaddr < addr) lo = mid + 1;
-        else if (f->bbs[mid].start_vaddr > addr) hi = mid;
+        uint64_t v = bb_addrs[mid];
+        if (v < addr) lo = mid + 1;
+        else if (v > addr) hi = mid;
         else return mid;
     }
     return BD_VAL_NONE;
@@ -150,8 +151,9 @@ static inline int cfg_bits_insert(cfg_bits *cb, uint64_t addr) {
         if (__builtin_expect(off < cb->range, 1)) {
             uint64_t *w = &cb->words[off >> 6];
             uint64_t mask = 1ull << (off & 63u);
-            if (*w & mask) return 0;
-            *w |= mask;
+            uint64_t old = *w;
+            if (old & mask) return 0;
+            *w = old | mask;
             return 1;
         }
         return 0;
@@ -249,11 +251,17 @@ static void sort_u64_inline(uint64_t *arr, uint32_t n) {
     qsort(arr, n, sizeof(uint64_t), cmp_u64);
 }
 
-static void sort_insts_range(bd_inst *arr, int lo, int hi) {
+typedef struct inst_sort_key {
+    uint64_t vaddr;
+    uint32_t idx;
+    uint32_t pad;
+} inst_sort_key;
+
+static void sort_inst_keys_range(inst_sort_key *arr, int lo, int hi) {
     while (lo < hi) {
         if (hi - lo <= 16) {
             for (int i = lo + 1; i <= hi; i++) {
-                bd_inst key = arr[i];
+                inst_sort_key key = arr[i];
                 uint64_t kv = key.vaddr;
                 int j = i - 1;
                 while (j >= lo && arr[j].vaddr > kv) {
@@ -265,27 +273,69 @@ static void sort_insts_range(bd_inst *arr, int lo, int hi) {
             return;
         }
         int mid = lo + ((hi - lo) >> 1);
-        if (arr[mid].vaddr < arr[lo].vaddr) { bd_inst t = arr[lo]; arr[lo] = arr[mid]; arr[mid] = t; }
-        if (arr[hi].vaddr < arr[lo].vaddr)  { bd_inst t = arr[lo]; arr[lo] = arr[hi];  arr[hi] = t; }
-        if (arr[mid].vaddr < arr[hi].vaddr) { bd_inst t = arr[mid]; arr[mid] = arr[hi]; arr[hi] = t; }
+        if (arr[mid].vaddr < arr[lo].vaddr) { inst_sort_key t = arr[lo]; arr[lo] = arr[mid]; arr[mid] = t; }
+        if (arr[hi].vaddr < arr[lo].vaddr)  { inst_sort_key t = arr[lo]; arr[lo] = arr[hi];  arr[hi] = t; }
+        if (arr[mid].vaddr < arr[hi].vaddr) { inst_sort_key t = arr[mid]; arr[mid] = arr[hi]; arr[hi] = t; }
         uint64_t pivot = arr[hi].vaddr;
         int i = lo, j = hi - 1;
         for (;;) {
             while (i <= j && arr[i].vaddr < pivot) i++;
             while (i <= j && arr[j].vaddr > pivot) j--;
             if (i >= j) break;
-            bd_inst t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+            inst_sort_key t = arr[i]; arr[i] = arr[j]; arr[j] = t;
             i++; j--;
         }
-        { bd_inst t = arr[i]; arr[i] = arr[hi]; arr[hi] = t; }
+        { inst_sort_key t = arr[i]; arr[i] = arr[hi]; arr[hi] = t; }
         if (i - lo < hi - i) {
-            sort_insts_range(arr, lo, i - 1);
+            sort_inst_keys_range(arr, lo, i - 1);
             lo = i + 1;
         } else {
-            sort_insts_range(arr, i + 1, hi);
+            sort_inst_keys_range(arr, i + 1, hi);
             hi = i - 1;
         }
     }
+}
+
+static void sort_insts_by_addr(bd_ctx *ctx, bd_inst *arr, uint32_t n) {
+    if (n <= 1) return;
+    if (n <= 16) {
+        for (uint32_t i = 1; i < n; i++) {
+            bd_inst key = arr[i];
+            uint64_t kv = key.vaddr;
+            int j = (int)i - 1;
+            while (j >= 0 && arr[j].vaddr > kv) { arr[j + 1] = arr[j]; j--; }
+            arr[j + 1] = key;
+        }
+        return;
+    }
+    inst_sort_key stk[128];
+    bd_arena_mark mk = bd_arena_save(&ctx->arena);
+    int on_arena = (n > 128u);
+    inst_sort_key *keys = on_arena
+                        ? (inst_sort_key *)bd_arena_alloc(&ctx->arena, (size_t)n * sizeof(inst_sort_key), _Alignof(inst_sort_key))
+                        : stk;
+    if (!keys) return;
+    for (uint32_t i = 0; i < n; i++) {
+        keys[i].vaddr = arr[i].vaddr;
+        keys[i].idx = i;
+        keys[i].pad = 0;
+    }
+    sort_inst_keys_range(keys, 0, (int)n - 1);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t src = keys[i].idx;
+        if (src == i) continue;
+        bd_inst tmp = arr[i];
+        uint32_t cur = i;
+        while (src != i) {
+            arr[cur] = arr[src];
+            keys[cur].idx = cur;
+            cur = src;
+            src = keys[src].idx;
+        }
+        arr[cur] = tmp;
+        keys[cur].idx = cur;
+    }
+    if (on_arena) bd_arena_restore(&ctx->arena, mk);
 }
 
 static inline void add_leader(bd_ctx *ctx, uint32_t *n, uint64_t addr) {
@@ -519,7 +569,7 @@ bd_status bd_analyze_func_ex(bd_ctx *ctx, const bd_image *img, uint64_t entry_va
 
     // Inline specialized sorts (zero qsort indirect comparator overhead)
     uint64_t *leaders = ctx->leaders;
-    if (!insts_sorted && f->n_insts > 1) sort_insts_range(f->insts, 0, (int)f->n_insts - 1);
+    if (!insts_sorted && f->n_insts > 1) sort_insts_by_addr(ctx, f->insts, f->n_insts);
     if (!leaders_sorted && n_leaders > 1) sort_u64_inline(leaders, n_leaders);
 
     // Phase 2: Partition instructions into basic blocks (reusing ctx->bb_inst_start/count)
@@ -570,8 +620,23 @@ bd_status bd_analyze_func_ex(bd_ctx *ctx, const bd_image *img, uint64_t entry_va
 
     if (f->n_bbs == 0) return BD_ERR_DECODE;
 
-    // Phase 3: Wire CFG edges (caching tb/fb!) & pre-size bb->ops before lifting
-    for (uint32_t b = 0; b < f->n_bbs; b++) {
+    // Phase 3: Wire CFG edges (dense bb_addrs + O(1) fallthrough!) & pre-size bb->ops before lifting
+    uint32_t nb = f->n_bbs;
+    uint64_t bb_addrs_stk[128];
+    int bb_addrs_heap = 0;
+    uint64_t *bb_addrs;
+    if (nb <= 128u) {
+        bb_addrs = bb_addrs_stk;
+    } else if (ctx->leaders && ctx->leaders_cap >= nb) {
+        bb_addrs = ctx->leaders;
+    } else {
+        bb_addrs = (uint64_t *)malloc((size_t)nb * sizeof(uint64_t));
+        bb_addrs_heap = (bb_addrs != NULL);
+    }
+    if (bb_addrs) {
+        for (uint32_t b = 0; b < nb; b++) bb_addrs[b] = f->bbs[b].start_vaddr;
+    }
+    for (uint32_t b = 0; b < nb; b++) {
         uint32_t st = ctx->bb_inst_start[b];
         uint32_t cnt = ctx->bb_inst_count[b];
         if (cnt == 0) continue;
@@ -584,7 +649,7 @@ bd_status bd_analyze_func_ex(bd_ctx *ctx, const bd_image *img, uint64_t entry_va
             // exit block
         } else if (last->mn == BD_MN_JMP) {
             if (last->op[0].kind == BD_OPND_REL) {
-                cached_tb = find_bb_by_addr(f, (uint64_t)last->op[0].disp);
+                cached_tb = bb_addrs ? find_bb_by_addr(bb_addrs, nb, (uint64_t)last->op[0].disp) : BD_VAL_NONE;
                 if (cached_tb != BD_VAL_NONE) bd_bb_add_edge(ctx, b, cached_tb);
             } else if (last->flags & BD_INST_INDIRECT) {
                 uint64_t jt_tgts[256];
@@ -602,7 +667,7 @@ bd_status bd_analyze_func_ex(bd_ctx *ctx, const bd_image *img, uint64_t entry_va
                     sw->cases = (bd_switch_case *)bd_arena_alloc(&ctx->arena, njt * sizeof(bd_switch_case), _Alignof(bd_switch_case));
                     sw->n_cases = 0;
                     for (uint32_t j = 0; j < njt; j++) {
-                        uint32_t tb = find_bb_by_addr(f, jt_tgts[j]);
+                        uint32_t tb = bb_addrs ? find_bb_by_addr(bb_addrs, nb, jt_tgts[j]) : BD_VAL_NONE;
                         if (tb != BD_VAL_NONE) {
                             sw->cases[sw->n_cases].value = (int64_t)j;
                             sw->cases[sw->n_cases].target_bb = tb;
@@ -617,12 +682,18 @@ bd_status bd_analyze_func_ex(bd_ctx *ctx, const bd_image *img, uint64_t entry_va
             uint8_t top = (last->mn == BD_MN_JCC) ? (last->opnd_count == 3 ? 2 : 0)
                         : ((last->mn == BD_MN_CBZ || last->mn == BD_MN_CBNZ) ? 1 : 2);
             uint64_t tgt = (uint64_t)last->op[top].disp;
-            cached_tb = find_bb_by_addr(f, tgt);
-            cached_fb = find_bb_by_addr(f, fall);
+            if (bb_addrs) {
+                cached_tb = find_bb_by_addr(bb_addrs, nb, tgt);
+                if (b + 1u < nb && bb_addrs[b + 1u] == fall) cached_fb = b + 1u;
+                else cached_fb = find_bb_by_addr(bb_addrs, nb, fall);
+            }
             if (cached_tb != BD_VAL_NONE) bd_bb_add_edge(ctx, b, cached_tb);
             if (cached_fb != BD_VAL_NONE) bd_bb_add_edge(ctx, b, cached_fb);
         } else {
-            cached_fb = find_bb_by_addr(f, fall);
+            if (bb_addrs) {
+                if (b + 1u < nb && bb_addrs[b + 1u] == fall) cached_fb = b + 1u;
+                else cached_fb = find_bb_by_addr(bb_addrs, nb, fall);
+            }
             if (cached_fb != BD_VAL_NONE) bd_bb_add_edge(ctx, b, cached_fb);
         }
 
@@ -655,6 +726,7 @@ bd_status bd_analyze_func_ex(bd_ctx *ctx, const bd_image *img, uint64_t entry_va
             }
         }
     }
+    if (bb_addrs_heap) free(bb_addrs);
 
     f->ops_raw = f->n_ops;
 
@@ -1046,13 +1118,21 @@ static void link_cross_block_regs(bd_ctx *ctx, val_alias *al, int has_loops) {
     if (f->n_rpo <= 1) return;
 
     int use_reach = 0;
-    uint32_t def_mask = 0xFFFFu;
+    uint32_t def_mask = 0;
     uint32_t *reach = NULL;
     if (f->n_bbs >= 128u) {
         def_mask = build_reach_regs(ctx);
         if (!def_mask) goto prune_ret;
         reach = ctx->reach_regs;
         use_reach = (reach != NULL && ctx->reach_cap >= f->n_bbs * BD_EXIT_REGS);
+    } else {
+        for (uint32_t ri = 0; ri < f->n_rpo; ri++) {
+            const uint32_t *er = f->bbs[f->rpo[ri]].exit_regs;
+            for (uint32_t r = 0; r < BD_EXIT_REGS; r++) {
+                if (er[r] != BD_VAL_NONE) def_mask |= (1u << r);
+            }
+        }
+        if (!def_mask) goto prune_ret;
     }
 
     if (has_loops) {
@@ -1062,6 +1142,8 @@ static void link_cross_block_regs(bd_ctx *ctx, val_alias *al, int has_loops) {
             bd_bb *bb = &f->bbs[b];
             if (!(bb->flags & BD_BB_LOOP_HDR) || bb->n_preds < 2) continue;
 
+            uint32_t phi_for_reg[BD_EXIT_REGS];
+            uint32_t new_phi_mask = 0;
             for (uint32_t dm = def_mask; dm; dm &= (dm - 1u)) {
                 uint32_t r = (uint32_t)__builtin_ctz(dm);
                 uint32_t p_bbs[16];
@@ -1075,7 +1157,8 @@ static void link_cross_block_regs(bd_ctx *ctx, val_alias *al, int has_loops) {
                     if (f->bbs[pr].exit_regs[r] != BD_VAL_NONE) any_defined_in_pred = 1;
                     uint32_t def = use_reach ? reach[(size_t)pr * BD_EXIT_REGS + r] : find_reaching_reg(f, pr, r);
                     if (def == BD_VAL_NONE) continue;
-                    if (al->dirty && def < al->inited && al->parent[def] != def) def = alias_find(al, def);
+                    if (al->dirty && (uint32_t)(def - al->dirty_lo) <= (al->dirty_hi - al->dirty_lo) && al->parent[def] != def)
+                        def = alias_find(al, def);
                     p_bbs[np] = pr;
                     p_vals[np] = def;
                     np++;
@@ -1095,25 +1178,33 @@ static void link_cross_block_regs(bd_ctx *ctx, val_alias *al, int has_loops) {
                 f->ops[op_id].arg_count = np;
                 bd_bb_insert_op_front(ctx, b, op_id);
 
+                phi_for_reg[r] = phi_v;
+                new_phi_mask |= (1u << r);
+                if (bb->exit_regs[r] == BD_VAL_NONE) bb->exit_regs[r] = phi_v;
+                for (uint32_t k = 0; k < np; k++) {
+                    add_phi_copy(ctx, p_bbs[k], phi_v, p_vals[k]);
+                }
+            }
+            if (new_phi_mask) {
                 bd_op *ops = f->ops;
-                bd_val *vals = f->vals;
+                const bd_val *vals = f->vals;
                 uint32_t nv = f->n_vals;
-                for (uint32_t j = 0; j < bb->op_count; j++) {
-                    bd_op *op = &ops[bb->ops[j]];
+                const uint32_t *bops = bb->ops;
+                uint32_t bop_cnt = bb->op_count;
+                for (uint32_t j = 0; j < bop_cnt; j++) {
+                    bd_op *op = &ops[bops[j]];
                     if ((op->flags & BD_OP_DEAD) || op->kind == BD_IR_PHI) continue;
                     uint32_t nin = op->n_in;
                     for (uint32_t k = 0; k < nin; k++) {
                         uint32_t iv = op->in[k];
                         if (iv < nv && vals[iv].def_op == BD_VAL_NONE &&
-                            !(vals[iv].flags & (BD_VAL_CONST | BD_VAL_PARAM | BD_VAL_PHI)) &&
-                            vals[iv].reg == r) {
-                            alias_set(al, iv, phi_v);
+                            !(vals[iv].flags & (BD_VAL_CONST | BD_VAL_PARAM | BD_VAL_PHI))) {
+                            uint16_t vr = vals[iv].reg;
+                            if (vr < BD_EXIT_REGS && (new_phi_mask & (1u << vr))) {
+                                alias_set(al, iv, phi_for_reg[vr]);
+                            }
                         }
                     }
-                }
-                if (bb->exit_regs[r] == BD_VAL_NONE) bb->exit_regs[r] = phi_v;
-                for (uint32_t k = 0; k < np; k++) {
-                    add_phi_copy(ctx, p_bbs[k], phi_v, p_vals[k]);
                 }
             }
         }
@@ -1133,11 +1224,10 @@ static void link_cross_block_regs(bd_ctx *ctx, val_alias *al, int has_loops) {
             if (bb->n_preds == 0 || bb->op_count == 0) continue;
 
             uint32_t live_in[BD_EXIT_REGS];
-            memset(live_in, 0xFF, sizeof(live_in));
             uint32_t live_mask = 0;
 
             bd_op *ops = f->ops;
-            bd_val *vals = f->vals;
+            const bd_val *vals = f->vals;
             uint32_t nv = f->n_vals;
             const uint32_t *bops = bb->ops;
             uint32_t bop_cnt = bb->op_count;
@@ -1151,9 +1241,10 @@ static void link_cross_block_regs(bd_ctx *ctx, val_alias *al, int has_loops) {
                     if (iv >= nv) continue;
                     const bd_val *v = &vals[iv];
                     if (v->def_op != BD_VAL_NONE || (v->flags & (BD_VAL_CONST | BD_VAL_PARAM | BD_VAL_PHI))) continue;
-                    if (v->reg >= BD_EXIT_REGS) continue;
-                    live_in[v->reg] = iv;
-                    live_mask |= (1u << v->reg);
+                    uint16_t vr = v->reg;
+                    if (vr >= BD_EXIT_REGS) continue;
+                    live_in[vr] = iv;
+                    live_mask |= (1u << vr);
                 }
             }
             live_mask &= def_mask;
@@ -1166,7 +1257,8 @@ static void link_cross_block_regs(bd_ctx *ctx, val_alias *al, int has_loops) {
                     uint32_t pr = bb->preds[0];
                     uint32_t def = use_reach ? reach[(size_t)pr * BD_EXIT_REGS + r] : find_reaching_reg(f, pr, r);
                     if (def == BD_VAL_NONE) continue;
-                    if (al->dirty && def < al->inited && al->parent[def] != def) def = alias_find(al, def);
+                    if (al->dirty && (uint32_t)(def - al->dirty_lo) <= (al->dirty_hi - al->dirty_lo) && al->parent[def] != def)
+                        def = alias_find(al, def);
                     if (def == old_v) continue;
                     pass_changed = 1;
                     alias_set(al, old_v, def);
@@ -1184,7 +1276,8 @@ static void link_cross_block_regs(bd_ctx *ctx, val_alias *al, int has_loops) {
                     uint32_t pr = bb->preds[p];
                     uint32_t def = use_reach ? reach[(size_t)pr * BD_EXIT_REGS + r] : find_reaching_reg(f, pr, r);
                     if (def == BD_VAL_NONE) continue;
-                    if (al->dirty && def < al->inited && al->parent[def] != def) def = alias_find(al, def);
+                    if (al->dirty && (uint32_t)(def - al->dirty_lo) <= (al->dirty_hi - al->dirty_lo) && al->parent[def] != def)
+                        def = alias_find(al, def);
                     if (def == old_v) continue;
                     p_bbs[np] = pr;
                     p_vals[np] = def;
@@ -1567,11 +1660,12 @@ static int fold_constants_and_algebra(bd_ctx *ctx, val_alias *al) {
         }
     }
     alias_flush(f, al, 0);
+    #undef AL_SYNC
     return changed;
 }
 
 // Single-pass dead stack-store elimination (collects store indices during load scan!)
-static int dead_stack_store_elim(bd_ctx *ctx) {
+static int dead_stack_store_elim(bd_ctx *ctx, int dec_uses) {
     bd_func *f = &ctx->func;
     if (f->n_slots == 0) return 0;
     uint32_t cap = 64;
@@ -1635,6 +1729,8 @@ static int dead_stack_store_elim(bd_ctx *ctx) {
         }
     }
     int changed = 0;
+    uint32_t nv = f->n_vals;
+    bd_val *wvals = f->vals;
     for (uint32_t si = 0; si < n_stores; si++) {
         bd_op *op = &f->ops[stores[si]];
         int32_t off = vals[op->in[0]].stack_off;
@@ -1646,35 +1742,68 @@ static int dead_stack_store_elim(bd_ctx *ctx) {
         }
         if (!alive) {
             op->flags |= BD_OP_DEAD;
+            if (dec_uses) {
+                uint32_t nin = op->n_in;
+                if (nin > 0 && op->in[0] < nv && wvals[op->in[0]].use_count > 0) wvals[op->in[0]].use_count--;
+                if (nin > 1 && op->in[1] < nv && wvals[op->in[1]].use_count > 0) wvals[op->in[1]].use_count--;
+            }
             changed = 1;
         }
     }
     return changed;
 }
 
-// Returns bit0 = any op killed, bit1 = a BD_IR_LOAD op killed, bit2 = a BD_IR_PHI op killed
-static int dead_code_elim(bd_func *f) {
-    int changed = 0;
-    recompute_use_counts(f);
+static void prune_phi_copies_and_count_src(bd_func *f, int add_use) {
+    if (!f->has_phis) return;
     bd_val *vals = f->vals;
     uint32_t nv = f->n_vals;
-    if (f->has_phis) {
-        for (uint32_t b = 0; b < f->n_bbs; b++) {
-            const bd_bb *bb = &f->bbs[b];
-            for (uint32_t k = 0; k < bb->n_phi_copies; k++) {
-                uint32_t sv = bb->phi_src[k];
-                if (sv < nv) vals[sv].use_count++;
+    const bd_op *ops = f->ops;
+    uint32_t no = f->n_ops;
+    uint32_t any_phi = 0;
+    for (uint32_t b = 0; b < f->n_bbs; b++) {
+        bd_bb *bb = &f->bbs[b];
+        uint32_t npc = bb->n_phi_copies;
+        if (npc == 0) continue;
+        uint32_t *pd = bb->phi_dst;
+        uint32_t *ps = bb->phi_src;
+        uint32_t w = 0;
+        for (uint32_t k = 0; k < npc; k++) {
+            uint32_t dv = pd[k];
+            if (dv >= nv || vals[dv].def_op >= no || (ops[vals[dv].def_op].flags & BD_OP_DEAD)) {
+                continue;
             }
+            uint32_t sv = ps[k];
+            if (add_use && sv < nv) vals[sv].use_count++;
+            pd[w] = dv;
+            ps[w] = sv;
+            w++;
         }
+        bb->n_phi_copies = w;
+        any_phi |= w;
     }
+    if (!any_phi) f->has_phis = 0;
+}
+
+// Returns bit0 = any op killed, bit1 = a BD_IR_LOAD op killed, bit2 = a BD_IR_PHI op killed
+static int dead_code_elim(bd_func *f, int need_recompute, uint32_t *out_live) {
+    int changed = 0;
+    bd_val *vals = f->vals;
+    uint32_t nv = f->n_vals;
+    if (need_recompute) {
+        recompute_use_counts(f);
+        prune_phi_copies_and_count_src(f, 1);
+    }
+    uint32_t live = 0;
     bd_op *ops = f->ops;
     const uint32_t *ap = f->arg_pool;
     for (int i = (int)f->n_ops - 1; i >= 0; i--) {
         bd_op *op = &ops[i];
-        if (op->flags & (BD_OP_DEAD | BD_OP_SIDEEFFECT | BD_OP_PINNED)) continue;
-        if (op->kind == BD_IR_ARG_IN) continue;
-        if (op->out != BD_VAL_NONE && vals[op->out].use_count == 0) {
-            op->flags |= BD_OP_DEAD;
+        uint8_t fl = op->flags;
+        if (fl & BD_OP_DEAD) continue;
+        if (!(fl & (BD_OP_SIDEEFFECT | BD_OP_PINNED)) &&
+            op->kind != BD_IR_ARG_IN &&
+            op->out != BD_VAL_NONE && vals[op->out].use_count == 0) {
+            op->flags = fl | BD_OP_DEAD;
             uint32_t nin = op->n_in;
             if (nin > 0) {
                 uint32_t v0 = op->in[0];
@@ -1688,9 +1817,10 @@ static int dead_code_elim(bd_func *f) {
                     }
                 }
             }
-            if (op->arg_count > 0 && ap) {
+            uint32_t ac = op->arg_count;
+            if (ac > 0 && ap) {
                 const uint32_t *p = ap + op->arg_start;
-                for (uint32_t k = 0; k < op->arg_count; k++) {
+                for (uint32_t k = 0; k < ac; k++) {
                     uint32_t v = p[k];
                     if (v < nv && vals[v].use_count > 0) vals[v].use_count--;
                 }
@@ -1698,8 +1828,11 @@ static int dead_code_elim(bd_func *f) {
             changed |= 1;
             if (op->kind == BD_IR_LOAD) changed |= 2;
             else if (op->kind == BD_IR_PHI) changed |= 4;
+            continue;
         }
+        live++;
     }
+    if (out_live) *out_live = live;
     return changed;
 }
 
@@ -1712,44 +1845,40 @@ void bd_ssa_build_and_optimize(bd_ctx *ctx, const bd_image *img) {
     link_cross_block_regs(ctx, &al, has_loops);
 
     uint32_t iters = 0;
+    uint32_t live = f->n_ops;
     int uses_valid = 0;
+    int prev_phi_killed = 0;
     for (; iters < 6; iters++) {
         int c_mem = 0;
         if (iters == 0 && f->has_stack_ptr) {
             int fwd_sp = 0;
             c_mem |= promote_stack_slots_local(ctx, &al, &fwd_sp);
             if (fwd_sp) alias_flush(f, &al, 0);
-            if (f->has_stack_store && f->n_slots > 0) c_mem |= dead_stack_store_elim(ctx);
+            if (f->has_stack_store && f->n_slots > 0) c_mem |= dead_stack_store_elim(ctx, 0);
         }
         int c_fold = fold_constants_and_algebra(ctx, &al);
-        int c_dce = dead_code_elim(f);
+        int need_recomp = (iters == 0) || c_fold || !uses_valid || prev_phi_killed;
+        int c_dce = dead_code_elim(f, need_recomp, &live);
+        uses_valid = 1;
         if ((c_dce & 2) && f->has_stack_store && f->n_slots > 0) {
-            if (dead_stack_store_elim(ctx)) {
-                c_dce |= dead_code_elim(f);
+            if (dead_stack_store_elim(ctx, 1)) {
+                c_dce |= dead_code_elim(f, 0, &live);
             }
         }
-        if (!c_fold && !(c_dce & 4)) {
-            uses_valid = 1;
+        prev_phi_killed = (c_dce & 4) != 0;
+        if (!c_fold && !prev_phi_killed) {
             iters++;
             break;
         }
         if (!c_mem && !c_fold && !c_dce) {
-            uses_valid = 1;
             break;
         }
     }
     f->opt_iters = iters;
 
-    if (!uses_valid) {
+    if (!uses_valid || prev_phi_killed) {
         recompute_use_counts(f);
-        if (f->has_phis) {
-            for (uint32_t b = 0; b < f->n_bbs; b++) {
-                for (uint32_t k = 0; k < f->bbs[b].n_phi_copies; k++) {
-                    uint32_t sv = f->bbs[b].phi_src[k];
-                    if (sv < f->n_vals) f->vals[sv].use_count++;
-                }
-            }
-        }
+        prune_phi_copies_and_count_src(f, 1);
     }
     if (f->has_phis) {
         for (uint32_t b = 0; b < f->n_bbs; b++) {
@@ -1758,11 +1887,6 @@ void bd_ssa_build_and_optimize(bd_ctx *ctx, const bd_image *img) {
                 if (dv < f->n_vals) f->vals[dv].use_count++;
             }
         }
-    }
-
-    uint32_t live = 0;
-    for (uint32_t i = 0; i < f->n_ops; i++) {
-        if (!(f->ops[i].flags & BD_OP_DEAD)) live++;
     }
     f->ops_live = live;
 }

@@ -169,8 +169,7 @@ int bd_a64_decode_one(const uint8_t *code, size_t max_len, uint64_t vaddr, bd_in
         out->op[0] = a64_reg(rd, sz, 0);
         out->op[1] = a64_reg(rn, sz, 0);
         out->op[2].kind = BD_OPND_IMM; out->op[2].size = 1; out->op[2].disp = immr;
-        out->op[3].kind = BD_OPND_IMM; out->op[3].size = 1; out->op[3].disp = imms;
-        out->opnd_count = 4;
+        out->opnd_count = 3;
         return 1;
     }
     // ADD / ADDS / SUB / SUBS (immediate)
@@ -267,12 +266,11 @@ int bd_a64_decode_one(const uint8_t *code, size_t max_len, uint64_t vaddr, bd_in
             out->opnd_count = 3;
         } else {
             out->mn = BD_MN_MADD;
-            out->arch_tag = is_sub;
+            out->arch_tag = (uint16_t)(is_sub | ((uint16_t)ra << 1));
             out->op[0] = a64_reg(rd, sz, 0);
             out->op[1] = a64_reg(rn, sz, 0);
             out->op[2] = a64_reg(rm, sz, 0);
-            out->op[3] = a64_reg(ra, sz, 0);
-            out->opnd_count = 4;
+            out->opnd_count = 3;
         }
         return 1;
     }
@@ -341,7 +339,7 @@ void bd_a64_format_inst(const bd_inst *ins, const bd_image *img, bd_strbuf *sb, 
     case BD_MN_ADD: m = "add"; break;
     case BD_MN_SUB: m = "sub"; break;
     case BD_MN_MUL: m = "mul"; break;
-    case BD_MN_MADD: m = ins->arch_tag ? "msub" : "madd"; break;
+    case BD_MN_MADD: m = (ins->arch_tag & 1u) ? "msub" : "madd"; break;
     case BD_MN_DIV: m = "udiv"; break;
     case BD_MN_IDIV: m = "sdiv"; break;
     case BD_MN_AND: m = (ins->arch_tag & 2u) ? "bic" : "and"; break;
@@ -372,6 +370,15 @@ void bd_a64_format_inst(const bd_inst *ins, const bd_image *img, bd_strbuf *sb, 
             if (o->disp != 0) { bd_sb_append(sb, ", #", heap); bd_sb_i64(sb, o->disp, heap); }
             bd_sb_putc(sb, ']', heap);
         }
+    }
+    if (ins->mn == BD_MN_MADD) {
+        uint8_t rsz = ins->op[0].size ? ins->op[0].size : 8;
+        uint16_t ra_reg = a64_reg((uint8_t)((ins->arch_tag >> 1) & 31u), rsz, 0).reg;
+        bd_sb_append(sb, ", ", heap);
+        bd_sb_append(sb, bd_a64_reg_name(ra_reg, rsz), heap);
+    } else if (ins->mn == BD_MN_UBFM || ins->mn == BD_MN_SBFM) {
+        bd_sb_append(sb, ", ", heap);
+        bd_sb_hex(sb, (uint64_t)(ins->arch_tag & 0xFFu), heap);
     }
 }
 
@@ -501,11 +508,12 @@ void bd_a64_lift_block(bd_ctx *ctx, const bd_image *img, uint32_t bb_id,
         } else if (ins->mn == BD_MN_MADD) {
             uint32_t a = a64_get(ctx, regs, ins->op[1].reg, sz);
             uint32_t b = a64_get(ctx, regs, ins->op[2].reg, sz);
-            uint32_t c = a64_get(ctx, regs, ins->op[3].reg, sz);
+            uint16_t ra_reg = a64_reg((uint8_t)((ins->arch_tag >> 1) & 31u), sz, 0).reg;
+            uint32_t c = a64_get(ctx, regs, ra_reg, sz);
             uint32_t p = bd_val_new(ctx, sz, BD_REG_NONE);
             bd_op_new(ctx, bb_id, BD_IR_MUL, sz, p, a, b, BD_VAL_NONE, 0, pc);
             uint32_t r = bd_val_new(ctx, sz, ins->op[0].reg);
-            bd_op_new(ctx, bb_id, ins->arch_tag ? BD_IR_SUB : BD_IR_ADD, sz, r, c, p, BD_VAL_NONE, 0, pc);
+            bd_op_new(ctx, bb_id, (ins->arch_tag & 1u) ? BD_IR_SUB : BD_IR_ADD, sz, r, c, p, BD_VAL_NONE, 0, pc);
             if (ins->op[0].reg < BD_REG_MAX) regs[ins->op[0].reg] = r;
         } else if (ins->mn == BD_MN_UBFM || ins->mn == BD_MN_SBFM) {
             uint8_t immr = (uint8_t)(ins->arch_tag >> 8);

@@ -226,23 +226,45 @@ void bd_sb_shrink_if_large(bd_strbuf *sb, size_t max_keep, size_t shrink_to) {
 }
 
 void bd_sb_u64(bd_strbuf *sb, uint64_t v, int heap) {
-    if (sb->overflow) return;
+    static const char DIGITS2[201] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    if (__builtin_expect(sb->overflow, 0)) return;
     if (v < 10u) {
         bd_sb_putc_fast(sb, (char)('0' + v), heap);
         return;
     }
-    char tmp[24];
-    size_t i = 0;
-    while (v > 0) {
-        tmp[i++] = (char)('0' + (v % 10u));
-        v /= 10u;
+    if (v < 100u) {
+        bd_sb_append_n_fast(sb, DIGITS2 + (v << 1), 2u, heap);
+        return;
     }
+    char tmp[24];
+    size_t pos = sizeof(tmp);
+    while (v >= 100u) {
+        uint64_t q = v / 100u;
+        uint64_t r = (v - q * 100u) << 1;
+        v = q;
+        pos -= 2u;
+        tmp[pos] = DIGITS2[r];
+        tmp[pos + 1u] = DIGITS2[r + 1u];
+    }
+    if (v >= 10u) {
+        uint64_t r = v << 1;
+        pos -= 2u;
+        tmp[pos] = DIGITS2[r];
+        tmp[pos + 1u] = DIGITS2[r + 1u];
+    } else {
+        tmp[--pos] = (char)('0' + v);
+    }
+    size_t i = sizeof(tmp) - pos;
     if (__builtin_expect(i + 1u > sb->cap - sb->len, 0)) {
         bd_sb_reserve(sb, i, heap);
         if (sb->overflow) return;
     }
-    char *dst = sb->data + sb->len;
-    for (size_t j = 0; j < i; j++) dst[j] = tmp[i - 1 - j];
+    memcpy(sb->data + sb->len, tmp + pos, i);
     sb->len += i;
     sb->data[sb->len] = '\0';
 }
@@ -259,18 +281,13 @@ void bd_sb_i64(bd_strbuf *sb, int64_t v, int heap) {
 
 void bd_sb_hex(bd_strbuf *sb, uint64_t v, int heap) {
     static const char HEX[] = "0123456789abcdef";
-    if (sb->overflow) return;
+    if (__builtin_expect(sb->overflow, 0)) return;
     if (v == 0) {
         bd_sb_lit(sb, "0x0", heap);
         return;
     }
-    char tmp[16];
-    size_t i = 0;
-    while (v > 0) {
-        tmp[i++] = HEX[v & 0xFu];
-        v >>= 4;
-    }
-    size_t need = i + 2u;
+    size_t digits = (size_t)((67u - (unsigned)__builtin_clzll(v)) >> 2);
+    size_t need = digits + 2u;
     if (__builtin_expect(need + 1u > sb->cap - sb->len, 0)) {
         bd_sb_reserve(sb, need, heap);
         if (sb->overflow) return;
@@ -278,7 +295,10 @@ void bd_sb_hex(bd_strbuf *sb, uint64_t v, int heap) {
     char *dst = sb->data + sb->len;
     dst[0] = '0';
     dst[1] = 'x';
-    for (size_t j = 0; j < i; j++) dst[2 + j] = tmp[i - 1 - j];
+    for (size_t j = digits; j > 0; j--) {
+        dst[1u + j] = HEX[v & 0xFu];
+        v >>= 4;
+    }
     sb->len += need;
     sb->data[sb->len] = '\0';
 }
@@ -540,18 +560,20 @@ void bd_func_reset_keep_pools(bd_ctx *ctx) {
     uint64_t *callees = f->callees;    uint32_t callees_cap = f->callees_cap;
     uint64_t *drefs = f->data_refs;    uint32_t drefs_cap = f->data_refs_cap;
 
-    // Keep worker footprint lean (avg func: 91 insts, 20 bbs, 145 ops, 4.1 KB arena)
-    BD_TRIM_HEAP(insts, insts_cap, 512u, 256u, bd_inst);
-    BD_TRIM_HEAP(ops, ops_cap, 1024u, 256u, bd_op);
-    BD_TRIM_HEAP(arg_pool, args_cap, 1024u, 256u, uint32_t);
-    BD_TRIM_HEAP(vals, vals_cap, 1024u, 512u, bd_val);
-    BD_TRIM_HEAP(bbs, bbs_cap, 128u, 64u, bd_bb);
-    BD_TRIM_HEAP(sw, sw_cap, 16u, 8u, bd_switch_table);
-    BD_TRIM_HEAP(types, types_cap, 64u, 16u, bd_type);
-    BD_TRIM_HEAP(slots, slots_cap, 64u, 32u, bd_stack_slot);
-    BD_TRIM_HEAP(vars, vars_cap, 128u, 64u, bd_local_var);
-    BD_TRIM_HEAP(callees, callees_cap, 128u, 32u, uint64_t);
-    BD_TRIM_HEAP(drefs, drefs_cap, 128u, 32u, uint64_t);
+    // Keep worker footprint lean (avg func: 91 insts, 20 bbs, 145 ops, 3.7 KB arena)
+    if (!ctx->skip_pool_trim) {
+        BD_TRIM_HEAP(insts, insts_cap, 512u, 256u, bd_inst);
+        BD_TRIM_HEAP(ops, ops_cap, 1024u, 256u, bd_op);
+        BD_TRIM_HEAP(arg_pool, args_cap, 1024u, 256u, uint32_t);
+        BD_TRIM_HEAP(vals, vals_cap, 1024u, 512u, bd_val);
+        BD_TRIM_HEAP(bbs, bbs_cap, 128u, 64u, bd_bb);
+        BD_TRIM_HEAP(sw, sw_cap, 16u, 8u, bd_switch_table);
+        BD_TRIM_HEAP(types, types_cap, 64u, 16u, bd_type);
+        BD_TRIM_HEAP(slots, slots_cap, 64u, 32u, bd_stack_slot);
+        BD_TRIM_HEAP(vars, vars_cap, 128u, 64u, bd_local_var);
+        BD_TRIM_HEAP(callees, callees_cap, 128u, 32u, uint64_t);
+        BD_TRIM_HEAP(drefs, drefs_cap, 128u, 32u, uint64_t);
+    }
 
     memset(f, 0, sizeof(*f));
     f->insts = insts;         f->insts_cap = insts_cap;
@@ -565,6 +587,8 @@ void bd_func_reset_keep_pools(bd_ctx *ctx) {
     f->vars = vars;           f->vars_cap = vars_cap;
     f->callees = callees;     f->callees_cap = callees_cap;
     f->data_refs = drefs;     f->data_refs_cap = drefs_cap;
+
+    if (ctx->skip_pool_trim) return;
 
     // Trim oversized scratch buffers too
     BD_TRIM_HEAP(ctx->wl, ctx->wl_cap, 256u, 128u, uint64_t);

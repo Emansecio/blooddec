@@ -111,6 +111,23 @@ void *bd_arena_alloc(bd_arena *a, size_t size, size_t align);
 void *bd_arena_calloc(bd_arena *a, size_t count, size_t size, size_t align);
 char *bd_arena_strdup_n(bd_arena *a, const char *s, size_t n);
 
+typedef struct bd_arena_mark {
+    bd_arena_slab *slab;
+    size_t used;
+} bd_arena_mark;
+
+static inline bd_arena_mark bd_arena_save(const bd_arena *a) {
+    bd_arena_mark m = { a->current, a->current ? a->current->used : 0 };
+    return m;
+}
+
+static inline void bd_arena_restore(bd_arena *a, bd_arena_mark m) {
+    if (!m.slab) return;
+    m.slab->used = m.used;
+    for (bd_arena_slab *s = m.slab->next; s; s = s->next) s->used = 0;
+    a->current = m.slab;
+}
+
 // Fast growable byte buffer (arena or caller-backed)
 typedef struct bd_strbuf {
     char *data;
@@ -237,9 +254,10 @@ typedef struct bd_inst {
     uint8_t  cond;     // bd_cond or BD_CC_NONE
     uint8_t  flags;    // bit 0: rep, bit 1: repne, bit 2: lock, bit 3: is_term, bit 4: is_call, bit 5: is_indirect, bit 6: is_branch, bit 7: is_ret
     uint16_t mn;       // bd_mnemonic
-    uint16_t arch_tag; // optional sub-variant (e.g. byte width / float double)
-    bd_opnd  op[4];
+    uint16_t arch_tag; // optional sub-variant (e.g. byte width / float double / packed 4th operand)
+    bd_opnd  op[3];
 } bd_inst;
+_Static_assert(sizeof(bd_inst) == 64, "bd_inst must fit in one 64-byte cache line");
 
 #define BD_INST_REP      (1u << 0)
 #define BD_INST_REPNE    (1u << 1)
@@ -685,6 +703,7 @@ typedef struct bd_ctx {
     uint32_t *dom_stk_bb;
     uint32_t *dom_stk_si;
     uint32_t  dom_cap;
+    uint8_t   skip_pool_trim;
     bd_strbuf sb_body;
     bd_strbuf sb_code;
     bd_strbuf sb_sig;
