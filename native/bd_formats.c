@@ -781,12 +781,14 @@ int32_t bd_api_analyze_js(
     if (!data || !out_len) return -1;
     const char *s = (const char *)data;
 
-    js_strset imports, urls, ipcs, funcs, smaps;
+    js_strset imports, urls, ipcs, funcs;
     memset(&imports, 0, sizeof(imports));
     memset(&urls, 0, sizeof(urls));
     memset(&ipcs, 0, sizeof(ipcs));
     memset(&funcs, 0, sizeof(funcs));
-    memset(&smaps, 0, sizeof(smaps));
+    const char *smap_ptr[16];
+    uint16_t smap_len[16];
+    uint16_t n_smaps = 0;
 
     size_t lines = len > 0 ? 1 : 0;
     for (size_t i = 0; i < len; i++) {
@@ -862,10 +864,13 @@ int32_t bd_api_analyze_js(
                 }
                 break;
             case 's':
-                if (smaps.count < 16 && i + 17 < len && memcmp(s + i, "sourceMappingURL=", 17) == 0) {
+                if (n_smaps < 16 && i + 17 < len && memcmp(s + i, "sourceMappingURL=", 17) == 0) {
                     size_t u = i + 17;
                     while (u < len && s[u] != '\n' && s[u] != '\r' && s[u] != ' ' && (u - (i + 17)) < 256) u++;
-                    if (u > i + 17) js_set_add(&smaps, s + i + 17, u - (i + 17));
+                    if (u > i + 17) {
+                        smap_ptr[n_smaps] = s + i + 17;
+                        smap_len[n_smaps++] = (uint16_t)(u - (i + 17));
+                    }
                     i = u - 1;
                 }
                 break;
@@ -897,7 +902,10 @@ int32_t bd_api_analyze_js(
     bd_sb_append(&sb, "],\"functions\":[", 1);
     sb_append_js_set(&sb, &funcs);
     bd_sb_append(&sb, "],\"source_maps\":[", 1);
-    sb_append_js_set(&sb, &smaps);
+    for (uint16_t k = 0; k < n_smaps; k++) {
+        if (k > 0) bd_sb_putc(&sb, ',', 1);
+        sb_jstr(&sb, smap_ptr[k], smap_len[k]);
+    }
     bd_sb_append(&sb, "],\"limitations\":[\"Fast lexical static JS/Electron analysis (up to 256 unique items per category); dynamically constructed URLs/IPC names and eval/obfuscated strings are not executed.\"]}", 1);
 
     int32_t rc = sb_copy_out(&sb, out_buf, out_cap, out_len);

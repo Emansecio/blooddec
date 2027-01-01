@@ -307,11 +307,26 @@ pub fn find_call_path_json(
     let edge_site: Vec<u64> = []
     let deg = Vec.filled<u64>(n_funcs, 0u64)
 
+    let last_ca: u64 = 0u64
+    let last_u: u64 = 0xFFFFFFFFFFFFFFFFu64
     let xi: u64 = 0u64
     while xi < n_xrefs {
         let xr = xrefs[xi]
         let caller_addr = containing_func_addr(bin, xr.from_vaddr)
-        match find_func_idx_by_addr(bin.funcs, caller_addr) {
+        let u_opt: Option<u64> = if caller_addr != 0u64 && caller_addr == last_ca && last_u != 0xFFFFFFFFFFFFFFFFu64 {
+            .Some(last_u)
+        } else {
+            let found_u = find_func_idx_by_addr(bin.funcs, caller_addr)
+            match found_u {
+                .Some(idx) => {
+                    last_ca = caller_addr
+                    last_u = idx
+                }
+                .None => {}
+            }
+            found_u
+        }
+        match u_opt {
             .Some(u) => {
                 match find_func_idx_by_addr(bin.funcs, xr.to_vaddr) {
                     .Some(v) => {

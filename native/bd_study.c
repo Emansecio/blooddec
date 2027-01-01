@@ -386,36 +386,13 @@ int32_t bd_api_inspect_container(
             uint32_t cd_off = rd32le(data + eocd_pos + 16);
 
             if ((uint64_t)cd_off + (uint64_t)cd_size <= len) {
-                // Classify high-level container subtype (apk/jar/ipa/zip)
+                // Single-pass Central Directory scan: classify subtype + emit up to 500 members + optional extract
                 int has_manifest_apk = 0, has_dex = 0, has_meta_inf = 0, has_payload_app = 0;
                 size_t scan = cd_off;
                 size_t cd_end = (size_t)cd_off + (size_t)cd_size;
-                uint32_t parsed = 0;
-                while (scan + 46 <= cd_end && parsed < total_entries) {
-                    if (rd32le(data + scan) != 0x02014b50u) break;
-                    uint16_t nl = rd16le(data + scan + 28);
-                    uint16_t xl = rd16le(data + scan + 30);
-                    uint16_t cl = rd16le(data + scan + 32);
-                    if (scan + 46u + nl + xl + cl > cd_end) break;
-                    const char *nm = (const char *)(data + scan + 46);
-                    if (nl == 19 && memcmp(nm, "AndroidManifest.xml", 19) == 0) has_manifest_apk = 1;
-                    if (nl >= 4 && memcmp(nm + nl - 4, ".dex", 4) == 0) has_dex = 1;
-                    if (nl >= 20 && memcmp(nm, "META-INF/MANIFEST.MF", 20) == 0) has_meta_inf = 1;
-                    if (nl >= 8 && memcmp(nm, "Payload/", 8) == 0) has_payload_app = 1;
-                    scan += 46u + nl + xl + cl;
-                    parsed++;
-                }
 
-                const char *fmt = "zip";
-                if (has_manifest_apk || has_dex) fmt = "apk";
-                else if (has_payload_app) fmt = "ipa";
-                else if (has_meta_inf) fmt = "jar";
-
-                bd_sb_puts(&sb, "{\"format\":", 1);
-                sb_append_json_str(&sb, fmt, strlen(fmt));
-                bd_sb_puts(&sb, ",\"members\":[", 1);
-
-                scan = cd_off;
+                bd_strbuf msb;
+                bd_sb_init(&msb);
                 int first = 1;
                 uint32_t total_members = 0;
                 uint32_t native_count = 0;
@@ -436,21 +413,26 @@ int32_t bd_api_inspect_container(
                     if (scan + 46u + nl + xl + cl > cd_end) break;
 
                     const char *nm = (const char *)(data + scan + 46);
+                    if (nl == 19 && memcmp(nm, "AndroidManifest.xml", 19) == 0) has_manifest_apk = 1;
+                    else if (nl >= 4 && memcmp(nm + nl - 4, ".dex", 4) == 0) has_dex = 1;
+                    else if (nl >= 20 && memcmp(nm, "META-INF/MANIFEST.MF", 20) == 0) has_meta_inf = 1;
+                    else if (nl >= 8 && memcmp(nm, "Payload/", 8) == 0) has_payload_app = 1;
+
                     const char *kind = classify_member_kind(nm, nl);
                     if (strncmp(kind, "native_", 7) == 0 || strcmp(kind, "object_file") == 0) {
                         native_count++;
                     }
 
                     if (total_members < 500) {
-                        if (!first) bd_sb_putc(&sb, ',', 1);
+                        if (!first) bd_sb_putc(&msb, ',', 1);
                         first = 0;
-                        bd_sb_puts(&sb, "{\"name\":", 1);
-                        sb_append_json_str(&sb, nm, nl);
-                        bd_sb_printf(&sb, 1, ",\"size\":%u,\"compressed_size\":%u,\"crc32\":\"0x%08x\",\"method\":\"%s\",\"kind\":",
+                        bd_sb_puts(&msb, "{\"name\":", 1);
+                        sb_append_json_str(&msb, nm, nl);
+                        bd_sb_printf(&msb, 1, ",\"size\":%u,\"compressed_size\":%u,\"crc32\":\"0x%08x\",\"method\":\"%s\",\"kind\":",
                                      uncomp_sz, comp_sz, crc32_v,
                                      method == 0 ? "stored" : (method == 8 ? "deflate" : "other"));
-                        sb_append_json_str(&sb, kind, strlen(kind));
-                        bd_sb_putc(&sb, '}', 1);
+                        sb_append_json_str(&msb, kind, strlen(kind));
+                        bd_sb_putc(&msb, '}', 1);
                     }
 
                     if (do_extract && !extracted && nl == extract_len && memcmp(nm, want_member, nl) == 0) {
@@ -489,6 +471,17 @@ int32_t bd_api_inspect_container(
                     scan += 46u + nl + xl + cl;
                     total_members++;
                 }
+
+                const char *fmt = "zip";
+                if (has_manifest_apk || has_dex) fmt = "apk";
+                else if (has_payload_app) fmt = "ipa";
+                else if (has_meta_inf) fmt = "jar";
+
+                bd_sb_puts(&sb, "{\"format\":", 1);
+                sb_append_json_str(&sb, fmt, strlen(fmt));
+                bd_sb_puts(&sb, ",\"members\":[", 1);
+                if (msb.len > 0) bd_sb_append_n(&sb, msb.data, msb.len, 1);
+                bd_sb_free(&msb);
 
                 bd_sb_printf(&sb, 1, "],\"total_members\":%u,\"native_candidates\":%u", total_members, native_count);
                 if (do_extract) {

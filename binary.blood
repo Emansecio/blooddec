@@ -1260,7 +1260,9 @@ pub fn collect_callgraph_raw(bin: LoadedBinary, max_edges: u64) -> (Vec<BdXref>,
     if max_edges == 0u64 || bin.text_size == 0u64 || bin.text_off > bin.bytes.len() || bin.text_size > bin.bytes.len() - bin.text_off {
         return ([], 0u64)
     }
-    let cap: u64 = if max_edges > 65536u64 { 65536u64 } else { max_edges }
+    let est = bin.text_size >> 2u64
+    let est_cap: u64 = if est < 256u64 { 256u64 } else if est > 65536u64 { 65536u64 } else { est }
+    let cap: u64 = if max_edges < est_cap { max_edges } else { est_cap }
     let out = Vec.filled<BdXref>(cap, BdXref { from_vaddr: 0u64, to_vaddr: 0u64, kind: 0u32, pad: 0u32 })
     let bv: [u8] = bin.bytes
     let n = BdNative.build_callgraph_xrefs(bin.arch, bv[bin.text_off..(bin.text_off + bin.text_size)], bin.text_vaddr, mut out)
