@@ -195,7 +195,7 @@ static int decode_mips32(const uint8_t *code, size_t max_len, uint64_t vaddr, bd
         break;
     }
     case FMT_BRANCH: {
-        uint64_t tgt = (uint64_t)((int64_t)(vaddr + 4) + ((int64_t)simm << 2));
+        uint64_t tgt = (uint64_t)((int64_t)(vaddr + 4) + ((int64_t)simm * 4));
         out->op[0] = mk_reg(rs);
         out->op[1] = (r->pcode_op == PC_BEQ || r->pcode_op == PC_BNE) ? mk_reg(rt) : mk_imm(0);
         out->op[2] = mk_rel(tgt);
@@ -274,7 +274,7 @@ static int decode_ppc32(const uint8_t *code, size_t max_len, uint64_t vaddr, bd_
         }
         break;
     case FMT_JUMP: {
-        int64_t off = (int64_t)bd_ppc32_f_li(w) << 2;
+        int64_t off = (int64_t)bd_ppc32_f_li(w) * 4;
         uint64_t tgt = (uint64_t)((int64_t)vaddr + off);
         out->op[0] = mk_rel(tgt);
         out->opnd_count = 1;
@@ -283,7 +283,7 @@ static int decode_ppc32(const uint8_t *code, size_t max_len, uint64_t vaddr, bd_
         break;
     }
     case FMT_BRANCH: {
-        int64_t off = (int64_t)bd_ppc32_f_bd(w) << 2;
+        int64_t off = (int64_t)bd_ppc32_f_bd(w) * 4;
         uint64_t tgt = (uint64_t)((int64_t)vaddr + off);
         out->op[0] = mk_rel(tgt);
         out->opnd_count = 1;
@@ -298,7 +298,7 @@ static int decode_ppc32(const uint8_t *code, size_t max_len, uint64_t vaddr, bd_
     case FMT_UIMM: // addis rd, ra, simm
         out->op[0] = mk_reg(rd);
         out->op[1] = mk_reg(ra);
-        out->op[2] = mk_imm((int64_t)simm << 16);
+        out->op[2] = mk_imm((int64_t)simm * 65536);
         out->opnd_count = 3;
         break;
     case FMT_IMM:
@@ -376,7 +376,7 @@ static int decode_arm32(const uint8_t *code, size_t max_len, uint64_t vaddr, bd_
         }
         break;
     case FMT_JUMP: {
-        int64_t off = ((int64_t)bd_arm32_f_imm24(w) << 2) + 8;
+        int64_t off = ((int64_t)bd_arm32_f_imm24(w) * 4) + 8;
         uint64_t tgt = (uint64_t)((int64_t)vaddr + off);
         out->op[0] = mk_rel(tgt);
         out->opnd_count = 1;

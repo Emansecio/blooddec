@@ -74,7 +74,7 @@ int bd_a64_decode_one(const uint8_t *code, size_t max_len, uint64_t vaddr, bd_in
     }
     // B / BL
     if ((w & 0x7C000000u) == 0x14000000u) {
-        int64_t off = sext64(w & 0x03FFFFFFu, 26) << 2;
+        int64_t off = sext64(w & 0x03FFFFFFu, 26) * 4;
         uint8_t is_bl = (w >> 31) & 1u;
         out->mn = is_bl ? BD_MN_CALL : BD_MN_JMP;
         out->flags |= is_bl ? BD_INST_CALL : (BD_INST_BRANCH | BD_INST_TERM);
@@ -95,7 +95,7 @@ int bd_a64_decode_one(const uint8_t *code, size_t max_len, uint64_t vaddr, bd_in
     }
     // B.cond
     if ((w & 0xFF000010u) == 0x54000000u) {
-        int64_t off = sext64((w >> 5) & 0x7FFFFu, 19) << 2;
+        int64_t off = sext64((w >> 5) & 0x7FFFFu, 19) * 4;
         out->mn = BD_MN_JCC;
         out->cond = a64_cc_to_bd((uint8_t)(w & 15u));
         out->flags |= BD_INST_BRANCH | BD_INST_TERM;
@@ -107,7 +107,7 @@ int bd_a64_decode_one(const uint8_t *code, size_t max_len, uint64_t vaddr, bd_in
     }
     // CBZ / CBNZ
     if ((w & 0x7E000000u) == 0x34000000u) {
-        int64_t off = sext64((w >> 5) & 0x7FFFFu, 19) << 2;
+        int64_t off = sext64((w >> 5) & 0x7FFFFu, 19) * 4;
         out->mn = ((w >> 24) & 1u) ? BD_MN_CBNZ : BD_MN_CBZ;
         out->cond = ((w >> 24) & 1u) ? BD_CC_NE : BD_CC_E;
         out->flags |= BD_INST_BRANCH | BD_INST_TERM;
@@ -121,7 +121,7 @@ int bd_a64_decode_one(const uint8_t *code, size_t max_len, uint64_t vaddr, bd_in
     // TBZ / TBNZ
     if ((w & 0x7E000000u) == 0x36000000u) {
         uint8_t bit = (uint8_t)((((w >> 31) & 1u) << 5) | ((w >> 19) & 31u));
-        int64_t off = sext64((w >> 5) & 0x3FFFu, 14) << 2;
+        int64_t off = sext64((w >> 5) & 0x3FFFu, 14) * 4;
         out->mn = ((w >> 24) & 1u) ? BD_MN_TBNZ : BD_MN_TBZ;
         out->cond = ((w >> 24) & 1u) ? BD_CC_NE : BD_CC_E;
         out->flags |= BD_INST_BRANCH | BD_INST_TERM;
@@ -135,7 +135,7 @@ int bd_a64_decode_one(const uint8_t *code, size_t max_len, uint64_t vaddr, bd_in
     if ((w & 0x1F000000u) == 0x10000000u) {
         uint64_t imm = (((uint64_t)((w >> 5) & 0x7FFFFu)) << 2) | ((w >> 29) & 3u);
         int64_t simm = sext64(imm, 21);
-        uint64_t tgt = ((w >> 31) & 1u) ? ((vaddr & ~0xFFFull) + (simm << 12)) : (vaddr + simm);
+        uint64_t tgt = ((w >> 31) & 1u) ? ((vaddr & ~0xFFFull) + (uint64_t)(simm * 4096)) : (vaddr + (uint64_t)simm);
         out->mn = BD_MN_ADRP;
         out->op[0] = a64_reg(rd, 8, 0);
         out->op[1].kind = BD_OPND_IMM;

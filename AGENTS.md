@@ -20,5 +20,7 @@
 - Never add `malloc`/`free` inside per-function inner loops in `native/`; use `bd_arena_alloc`.
 - Never use mutable globals in `native/` hot paths; use `_Thread_local` or per-worker `bd_ctx`.
 - Never reintroduce `O(N^2)` scans in `native/bd_ssa.c`; use `val_alias` and flush once per pass.
+- Always retry fixed FFI output buffers in Blood (`binary.blood`) on `BD_ERR_BUF_SMALL` (`rc == 3`) up to a safe cap (`32 MiB`); never fail hard on a single `512 KiB` allocation.
+- Never use blind prefix or substring matching (`strncasecmp` without host delimiter, `memmem` on raw JSON) for HTTP security checks or JSON-RPC method routing in `native/bd_http.c`.
 - In Blood v0.0.28: `//` comments only, no `let mut`, use `"${...}"` string interpolation (no `+` on `str`), `s[a..b]` for string slicing, close linear values (`bsqlite.Database`, `std.os.Fd`) on every exit path.
 - Every change to `native/` or MCP/CLI must pass `make test`, `make roundtrip`, `make mcp-verify`, `make agent-verify`, `verify_wave5.py`, and `make bench`.

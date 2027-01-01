@@ -22,25 +22,43 @@ typedef struct bd_http_meta {
     uint32_t pad;
 } bd_http_meta;
 
-static int is_loopback_origin_slice(const char *s, size_t n) {
-    if (n == 0u) return 1;
-    if (n >= 16u && strncasecmp(s, "http://127.0.0.1", 16u) == 0) return 1;
-    if (n >= 16u && strncasecmp(s, "http://localhost", 16u) == 0) return 1;
-    if (n >= 12u && strncasecmp(s, "http://[::1]", 12u) == 0) return 1;
-    if (n >= 17u && strncasecmp(s, "https://127.0.0.1", 17u) == 0) return 1;
-    if (n >= 17u && strncasecmp(s, "https://localhost", 17u) == 0) return 1;
-    if (n >= 13u && strncasecmp(s, "https://[::1]", 13u) == 0) return 1;
-    return 0;
+static int match_loopback_origin(const char *s, size_t n, const char *pfx, size_t plen) {
+    if (n < plen || strncasecmp(s, pfx, plen) != 0) return 0;
+    if (n == plen) return 1;
+    if (s[plen] != ':') return 0;
+    size_t dlen = n - (plen + 1u);
+    if (dlen == 0u || dlen > 5u) return 0;
+    uint32_t port = 0u;
+    for (size_t i = plen + 1u; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < '0' || c > '9') return 0;
+        port = port * 10u + (uint32_t)(c - '0');
+    }
+    return port >= 1u && port <= 65535u;
 }
 
-static size_t parse_u64_dec(const char *s, size_t n) {
+static int is_loopback_origin_slice(const char *s, size_t n) {
+    if (n == 0u) return 1;
+    return match_loopback_origin(s, n, "http://127.0.0.1", 16u) ||
+           match_loopback_origin(s, n, "http://localhost", 16u) ||
+           match_loopback_origin(s, n, "http://[::1]", 12u) ||
+           match_loopback_origin(s, n, "https://127.0.0.1", 17u) ||
+           match_loopback_origin(s, n, "https://localhost", 17u) ||
+           match_loopback_origin(s, n, "https://[::1]", 13u);
+}
+
+static int parse_content_length(const char *s, size_t n, size_t *out) {
+    if (n == 0u) return 0;
     size_t v = 0u;
     for (size_t i = 0u; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
-        if (c < '0' || c > '9') break;
-        v = v * 10u + (size_t)(c - '0');
+        if (c < '0' || c > '9') return 0;
+        size_t d = (size_t)(c - '0');
+        if (v > (SIZE_MAX - d) / 10u) return 0;
+        v = v * 10u + d;
     }
-    return v;
+    *out = v;
+    return 1;
 }
 
 static int hdr_contains_ci(const char *val, size_t vlen, const char *tok, size_t tlen) {
@@ -175,6 +193,7 @@ int32_t bd_api_http_read_req(
     int keep_alive = is_http10 ? 0 : 1;
     int origin_ok = 1;
     size_t clen = 0u;
+    int has_clen = 0;
     int want_gzip = 0;
     int want_deflate = 0;
 
@@ -193,7 +212,11 @@ int32_t bd_api_http_read_req(
             while (vlen > 0u && (val[vlen - 1u] == ' ' || val[vlen - 1u] == '\t')) vlen--;
 
             if (klen == 14u && strncasecmp(rbuf + pos, "content-length", 14u) == 0) {
-                clen = parse_u64_dec(val, vlen);
+                size_t parsed_cl = 0u;
+                if (!parse_content_length(val, vlen, &parsed_cl)) return -1;
+                if (has_clen && parsed_cl != clen) return -1;
+                clen = parsed_cl;
+                has_clen = 1;
             } else if (klen == 6u && strncasecmp(rbuf + pos, "origin", 6u) == 0) {
                 origin_ok = is_loopback_origin_slice(val, vlen);
             } else if (klen == 14u && strncasecmp(rbuf + pos, "mcp-session-id", 14u) == 0) {
@@ -418,9 +441,51 @@ int32_t bd_api_http_send_resp(
     return (rc == 0) ? 0 : -1;
 }
 
-// Fast JSON-RPC helper: detect {"method":"tools/list"|"resources/list"} and
-// extract the raw "id" token slice so static catalog replies can be cached
-// raw + pre-compressed (level 6) and served in ~20us without re-encoding.
+static size_t json_skip_ws(const uint8_t *b, size_t n, size_t p) {
+    while (p < n && (b[p] == ' ' || b[p] == '\t' || b[p] == '\r' || b[p] == '\n')) p++;
+    return p;
+}
+
+static size_t json_skip_str(const uint8_t *b, size_t n, size_t p) {
+    if (p >= n || b[p] != '"') return p;
+    p++;
+    while (p < n) {
+        if (b[p] == '\\' && p + 1u < n) { p += 2u; continue; }
+        if (b[p] == '"') return p + 1u;
+        p++;
+    }
+    return n;
+}
+
+static size_t json_skip_val(const uint8_t *b, size_t n, size_t p) {
+    p = json_skip_ws(b, n, p);
+    if (p >= n) return n;
+    if (b[p] == '"') return json_skip_str(b, n, p);
+    if (b[p] == '{' || b[p] == '[') {
+        int depth = 0;
+        while (p < n) {
+            if (b[p] == '"') { p = json_skip_str(b, n, p); continue; }
+            if (b[p] == '{' || b[p] == '[') depth++;
+            else if (b[p] == '}' || b[p] == ']') {
+                depth--;
+                p++;
+                if (depth == 0) return p;
+                continue;
+            }
+            p++;
+        }
+        return n;
+    }
+    while (p < n && b[p] != ',' && b[p] != '}' && b[p] != ']' &&
+           b[p] != ' ' && b[p] != '\t' && b[p] != '\r' && b[p] != '\n') {
+        p++;
+    }
+    return p;
+}
+
+// Fast JSON-RPC helper: detect top-level {"method":"tools/list"|"resources/list"}
+// and extract the raw top-level "id" token slice so static catalog replies can
+// be cached and served without false-matching nested tool arguments.
 int32_t bd_api_http_classify_static_rpc(
     const uint8_t *body,
     size_t body_len,
@@ -431,40 +496,51 @@ int32_t bd_api_http_classify_static_rpc(
     if (out_id_len) *out_id_len = 0u;
     if (!body || body_len < 16u || !out_id || out_id_cap < 4u || !out_id_len) return 0;
 
+    size_t p = json_skip_ws(body, body_len, 0u);
+    if (p >= body_len || body[p] != '{') return 0;
+    p++;
+
     int kind = 0;
-    if (memmem(body, body_len, "\"tools/list\"", 12u)) kind = 1;
-    else if (memmem(body, body_len, "\"resources/list\"", 16u)) kind = 2;
-    else return 0;
-
-    // Require "method" key nearby so a tool argument string doesn't false-match
-    if (!memmem(body, body_len, "\"method\"", 8u)) return 0;
-    // Reject if batch array
-    size_t s = 0u;
-    while (s < body_len && (body[s] == ' ' || body[s] == '\t' || body[s] == '\r' || body[s] == '\n')) s++;
-    if (s >= body_len || body[s] != '{') return 0;
-
-    const uint8_t *idp = (const uint8_t *)memmem(body, body_len, "\"id\"", 4u);
-    if (!idp) return 0;
-    size_t p = (size_t)(idp - body) + 4u;
-    while (p < body_len && (body[p] == ' ' || body[p] == '\t' || body[p] == ':')) p++;
-    if (p >= body_len) return 0;
-
-    size_t st = p;
-    if (body[p] == '"') {
-        p++;
-        while (p < body_len) {
-            if (body[p] == '\\' && p + 1u < body_len) { p += 2u; continue; }
-            if (body[p] == '"') { p++; break; }
-            p++;
+    int closed = 0;
+    size_t id_st = 0u, id_en = 0u;
+    while (p < body_len) {
+        p = json_skip_ws(body, body_len, p);
+        if (p >= body_len) return 0;
+        if (body[p] == '}') {
+            p = json_skip_ws(body, body_len, p + 1u);
+            if (p != body_len) return 0;
+            closed = 1;
+            break;
         }
-    } else {
-        while (p < body_len && body[p] != ',' && body[p] != '}' && body[p] != ' ' && body[p] != '\r' && body[p] != '\t' && body[p] != '\n') {
-            p++;
+        if (body[p] == ',') { p++; continue; }
+        if (body[p] != '"') return 0;
+        size_t kst = p + 1u;
+        size_t ken_q = json_skip_str(body, body_len, p);
+        if (ken_q <= kst || body[ken_q - 1u] != '"') return 0;
+        size_t klen = (ken_q - 1u) - kst;
+        p = json_skip_ws(body, body_len, ken_q);
+        if (p >= body_len || body[p] != ':') return 0;
+        p = json_skip_ws(body, body_len, p + 1u);
+        size_t vst = p;
+        size_t ven = json_skip_val(body, body_len, p);
+        if (ven <= vst) return 0;
+
+        if (klen == 6u && memcmp(body + kst, "method", 6u) == 0) {
+            size_t vlen = ven - vst;
+            if (vlen == 12u && memcmp(body + vst, "\"tools/list\"", 12u) == 0) kind = 1;
+            else if (vlen == 16u && memcmp(body + vst, "\"resources/list\"", 16u) == 0) kind = 2;
+            else return 0;
+        } else if (klen == 2u && memcmp(body + kst, "id", 2u) == 0) {
+            id_st = vst;
+            id_en = ven;
         }
+        p = ven;
     }
-    size_t ilen = p - st;
-    if (ilen == 0u || ilen > out_id_cap) return 0;
-    memcpy(out_id, body + st, ilen);
+
+    if (!closed || kind == 0 || id_en <= id_st) return 0;
+    size_t ilen = id_en - id_st;
+    if (ilen > out_id_cap) return 0;
+    memcpy(out_id, body + id_st, ilen);
     *out_id_len = (uint64_t)ilen;
     return kind;
 }

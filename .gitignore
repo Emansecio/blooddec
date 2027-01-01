@@ -10,3 +10,5 @@ gmon.out
 *.obj
 /blooddec
 native/libbd_native.a
+.agents/
+skills-lock.json

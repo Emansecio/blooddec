@@ -1474,9 +1474,16 @@ pub fn extract_dwarf_types_json(bin: LoadedBinary) -> str needs { BdNative } {
     let str_s = if str_ok { bv[bin.debug_str_off..(bin.debug_str_off + bin.debug_str_size)] } else { empty_buf.view_of() }
     let ls_s = if ls_ok { bv[bin.debug_line_str_off..(bin.debug_line_str_off + bin.debug_line_str_size)] } else { empty_buf.view_of() }
 
-    let out_buf = Vec.filled<u8>(524288u64, 0u8)
+    let cap: u64 = 524288u64
+    let rc: i32 = 3i32
     let out_len: u64 = 0u64
-    let rc = BdNative.parse_dwarf_types(info_s, abbr_s, str_s, ls_s, mut out_buf, mut out_len)
+    let out_buf: Vec<u8> = []
+    while rc == 3i32 && cap <= 33554432u64 {
+        out_buf = Vec.filled<u8>(cap, 0u8)
+        out_len = 0u64
+        rc = BdNative.parse_dwarf_types(info_s, abbr_s, str_s, ls_s, mut out_buf, mut out_len)
+        if rc == 3i32 { cap = cap * 4u64 }
+    }
     if rc != 0i32 || out_len == 0u64 {
         return "{\"structs\":[],\"subprograms\":[],\"types_count\":0}\n"
     }
@@ -1721,9 +1728,16 @@ pub fn extract_rtti_vtables_json(bin: LoadedBinary) -> str needs { BdNative } {
 
 pub fn parse_pdb_file_json(path: str) -> str needs { std.sys.Fs, BdNative } {
     let data = try { std.sys.Fs.read(path)? } catch { _ => return "{\"error\":\"read_failed\"}\n" }
-    let out_buf = Vec.filled<u8>(524288u64, 0u8)
+    let cap: u64 = 524288u64
+    let rc: i32 = 3i32
     let out_len: u64 = 0u64
-    let rc = BdNative.parse_pdb(data, mut out_buf, mut out_len)
+    let out_buf: Vec<u8> = []
+    while rc == 3i32 && cap <= 33554432u64 {
+        out_buf = Vec.filled<u8>(cap, 0u8)
+        out_len = 0u64
+        rc = BdNative.parse_pdb(data, mut out_buf, mut out_len)
+        if rc == 3i32 { cap = cap * 4u64 }
+    }
     if rc != 0i32 || out_len == 0u64 {
         return "{\"error\":\"invalid_pdb\",\"code\":${std.text.show(rc)}}\n"
     }
@@ -1745,30 +1759,36 @@ pub fn run_engine(
     let (sdescs, fdescs) = overlay_pack_structs(overlay, mut blob_bytes)
 
     let out_cap: u64 = 524288u64
-    let out_buf = Vec.filled<u8>(out_cap, 0u8)
+    let rc: i32 = 3i32
     let out_len: u64 = 0u64
     let stats = empty_stats()
-
-    let rc = BdNative.run_desc_ex(
-        ctx_h,
-        bin.bytes,
-        blob_bytes.view_of(),
-        bin.arch,
-        bin.cc,
-        bin.seg_descs,
-        bin.sym_descs,
-        renames,
-        comments,
-        sigs,
-        sdescs,
-        fdescs,
-        entry_vaddr,
-        max_end,
-        mode,
-        mut out_buf,
-        mut out_len,
-        mut stats,
-    )
+    let out_buf: Vec<u8> = []
+    while rc == 3i32 && out_cap <= 33554432u64 {
+        out_buf = Vec.filled<u8>(out_cap, 0u8)
+        out_len = 0u64
+        stats = empty_stats()
+        rc = BdNative.run_desc_ex(
+            ctx_h,
+            bin.bytes,
+            blob_bytes.view_of(),
+            bin.arch,
+            bin.cc,
+            bin.seg_descs,
+            bin.sym_descs,
+            renames,
+            comments,
+            sigs,
+            sdescs,
+            fdescs,
+            entry_vaddr,
+            max_end,
+            mode,
+            mut out_buf,
+            mut out_len,
+            mut stats,
+        )
+        if rc == 3i32 { out_cap = out_cap * 4u64 }
+    }
     if rc != 0i32 || out_len == 0u64 {
         return (rc, "", stats)
     }

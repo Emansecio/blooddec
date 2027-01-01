@@ -140,13 +140,48 @@ try:
 
     st_rt, _, rt_r, _ = post({"jsonrpc": "2.0", "id": 6, "method": "resources/read", "params": {"uri": "binary://function/hash_u32"}}, sid)
     assert st_rt == 200 and "hash_u32" in json.loads(rt_r["result"]["contents"][0]["text"])["c_code"], rt_r
+
+    # BUG-04 regression: tool call with argument containing "tools/list" must NOT be hijacked by static cache
+    st_hij, _, hij_r, _ = post({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "set_comment", "arguments": {"addr": "0x1290", "comment": "tools/list"}}
+    }, sid)
+    assert st_hij == 200 and "content" in hij_r["result"] and "tools" not in hij_r["result"], hij_r
+
+    # BUG-01 regression: non-loopback prefix-spoofed Origin headers must be rejected with 403
+    for evil_origin in ["http://localhost.evil.com", "http://127.0.0.1.attacker.com", "http://localhost:99999", "http://localhost@evil.com"]:
+        conn.request("POST", "/mcp", body="{}", headers={"Content-Type": "application/json", "Origin": evil_origin})
+        er = conn.getresponse(); er.read()
+        assert er.status == 403, (evil_origin, er.status)
+
+    # BUG-05 regression: DELETE /mcp removes session; subsequent POST with deleted sid returns 404
+    conn.request("DELETE", "/mcp", headers={"Mcp-Session-Id": sid})
+    dr = conn.getresponse(); dr.read()
+    assert dr.status == 204, dr.status
+    st_gone, _, _, _ = post({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "binary_info", "arguments": {}}}, sid)
+    assert st_gone == 404, st_gone
+
+    # BUG-03 regression: overflowing Content-Length must return 400 Bad Request
+    conn.request("POST", "/mcp", body="", headers={"Content-Type": "application/json", "Content-Length": "18446744073709551616"})
+    br = conn.getresponse(); br.read()
+    assert br.status == 400, br.status
+
     conn.close()
-    print(f"=== 6. MCP STREAMABLE HTTP (30 tools={sz1}B, gzip={len(gz_raw)}B, 4 prompts, templates): OK ===")
+    print(f"=== 6. MCP STREAMABLE HTTP (30 tools={sz1}B, gzip={len(gz_raw)}B, 4 prompts, templates, security/session regressions): OK ===")
 finally:
     srv.terminate()
     try:
         srv.wait(timeout=3)
     except Exception:
         srv.kill()
+
+# 7. BUG-07 regression: large real-world function (>512 KiB JSON) succeeds via dynamic buffer retry
+LIBC = "/lib/x86_64-linux-gnu/libc.so.6"
+if os.path.exists(LIBC):
+    r_big = run(["decompile", LIBC, "0x6b830", "--json"])
+    assert r_big.returncode == 0 and len(r_big.stdout) > 524288, (r_big.returncode, len(r_big.stdout), r_big.stderr[:200])
+    j_big = json.loads(r_big.stdout)
+    assert "c_code" in j_big, list(j_big.keys())
+    print(f"=== 7. LARGE FUNCTION BUFFER RETRY REGRESSION (libc 0x6b830 = {len(r_big.stdout)}B JSON): OK ===")
 
 print("ALL AGENT-DX REGRESSION TESTS PASSED!")

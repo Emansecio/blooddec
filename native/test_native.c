@@ -386,6 +386,52 @@ int main(void) {
         printf("IR-RAW-JSON REGRESSION (raw=%u > opt=%u): OK!\n", st_raw.ops_live, st_opt.ops_live);
     }
 
+    // Regression (BUG-02): truncated PDB stream and uint32 stream-size overflow must fail with BD_ERR_INVALID
+    {
+        uint8_t tp[512 * 3];
+        memset(tp, 0, sizeof(tp));
+        memcpy(tp, "Microsoft C/C++ MSF 7.00\r\n\x1a\x44\x53\0\0\0", 32);
+        uint32_t bsz = 512, dsz = 1024, map = 1, d0 = 2, d1 = 2;
+        memcpy(tp + 32, &bsz, 4); memcpy(tp + 44, &dsz, 4); memcpy(tp + 52, &map, 4);
+        memcpy(tp + 512, &d0, 4); memcpy(tp + 516, &d1, 4);
+        uint64_t pol = 0;
+        assert(bd_api_parse_pdb(tp, 512 * 2 + 64, out, sizeof(out), &pol) == BD_ERR_INVALID);
+
+        uint8_t op[512 * 4];
+        memset(op, 0, sizeof(op));
+        memcpy(op, "Microsoft C/C++ MSF 7.00\r\n\x1a\x44\x53\0\0\0", 32);
+        dsz = 64;
+        memcpy(op + 32, &bsz, 4); memcpy(op + 44, &dsz, 4); memcpy(op + 52, &map, 4);
+        memcpy(op + 512, &d0, 4);
+        uint32_t nst = 5, big_ssz = 0xFFFFFFFEu;
+        memcpy(op + 1024, &nst, 4); memcpy(op + 1028, &big_ssz, 4);
+        assert(bd_api_parse_pdb(op, sizeof(op), out, sizeof(out), &pol) == BD_ERR_INVALID);
+        printf("PDB TRUNCATED & OVERFLOW REGRESSION: OK!\n");
+    }
+
+    // Regression (BUG-04): static RPC classifier must only match top-level method and valid closed JSON
+    {
+        extern int32_t bd_api_http_classify_static_rpc(const uint8_t *, size_t, uint8_t *, size_t, uint64_t *);
+        uint8_t idb[64]; uint64_t idl = 0;
+        const char *good = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{}}";
+        const char *nested = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"set_comment\",\"arguments\":{\"comment\":\"tools/list\"}}}";
+        const char *trunc = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\"";
+        assert(bd_api_http_classify_static_rpc((const uint8_t *)good, strlen(good), idb, sizeof(idb), &idl) == 1 && idl == 1 && idb[0] == '7');
+        assert(bd_api_http_classify_static_rpc((const uint8_t *)nested, strlen(nested), idb, sizeof(idb), &idl) == 0);
+        assert(bd_api_http_classify_static_rpc((const uint8_t *)trunc, strlen(trunc), idb, sizeof(idb), &idl) == 0);
+        printf("HTTP STATIC-RPC CLASSIFIER REGRESSION: OK!\n");
+    }
+
+    // Regression (BUG-08): negative branch offsets on AArch64/MIPS32/PPC32/ARM32 must decode UB-free
+    {
+        uint32_t a64_b_neg = 0x17FFFFFFu; // b -4
+        bd_inst ins;
+        assert(bd_a64_decode_one((const uint8_t *)&a64_b_neg, 4, 0x401004, &ins) == 1 && ins.op[0].disp == 0x401000);
+        uint8_t mips_bne_neg[4] = { 0x14, 0x85, 0xFF, 0xFE }; // bne $a0, $a1, -8
+        assert(bd_sleigh_decode_one(BD_ARCH_MIPS32, mips_bne_neg, 4, 0x401004, &ins) == 4 && ins.op[2].disp == 0x401000);
+        printf("NEGATIVE-BRANCH UB-FREE REGRESSION: OK!\n");
+    }
+
     bd_api_ctx_free(ctx);
     printf("ALL NATIVE TESTS PASSED!\n");
     return 0;

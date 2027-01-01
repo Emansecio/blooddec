@@ -78,6 +78,7 @@ fn serve_session_request(
     body: [u8],
     enc_pref: u32,
     keep_alive: u32,
+    allow_static_cache: bool,
     mut id_buf: [u8],
     mut tools_cache: Vec<u8>,
     mut tools_len: u64,
@@ -85,7 +86,9 @@ fn serve_session_request(
     mut res_len: u64,
 ) needs { std.sys.Fs, BdNative } {
     let id_len: u64 = 0u64
-    let rpc_kind = BdNative.http_classify_static_rpc(body, mut id_buf, mut id_len)
+    let rpc_kind = if allow_static_cache {
+        BdNative.http_classify_static_rpc(body, mut id_buf, mut id_len)
+    } else { 0i32 }
     if rpc_kind == 1i32 && tools_len > 0u64 && id_len > 0u64 {
         let tv: [u8] = tools_cache
         let _ = BdNative.http_send_static_rpc(cfd, sid_bytes, id_buf[0u64..id_len], tv[0u64..tools_len], enc_pref, keep_alive)
@@ -115,6 +118,18 @@ fn serve_session_request(
             let _ = BdNative.http_send_resp(cfd, 202i32, sid_bytes, empty_b, 0u32, keep_alive, 1u32)
         }
     }
+}
+
+fn remove_session_at(move sessions: Vec<HttpSessionEntry>, drop_idx: u64) -> Vec<HttpSessionEntry> {
+    let out: Vec<HttpSessionEntry> = []
+    let i: u64 = 0u64
+    for entry in move sessions {
+        if i != drop_idx {
+            out.push(move entry)
+        }
+        i = i + 1u64
+    }
+    move out
 }
 
 pub fn serve_mcp_http(
@@ -162,19 +177,32 @@ pub fn serve_mcp_http(
             let keep_alive_u: u32 = if (meta.flags & 4u32) != 0u32 { 1u32 } else { 0u32 }
             if keep_alive_u == 0u32 { keep_conn = false }
 
+            let sv: [u8] = sid_buf
+            let req_sid = if meta.sid_len > 0u32 {
+                try { std.text.from_utf8_slice(sv[0u64..meta.sid_len.to_u64()])?.clone() } catch { _ => "" }
+            } else { "" }
+
             if !loopback_ok {
                 send_empty_http(cfd, 403i32, keep_alive_u)
             } else if !path_is_mcp {
                 send_empty_http(cfd, 404i32, keep_alive_u)
             } else if meta.method == 3u32 {
-                send_empty_http(cfd, 204i32, keep_alive_u)
+                if !req_sid.is_empty() {
+                    match find_session_idx(sessions, req_sid) {
+                        .Some(didx) => {
+                            sessions = remove_session_at(move sessions, didx)
+                            send_empty_http(cfd, 204i32, keep_alive_u)
+                        }
+                        .None => {
+                            send_empty_http(cfd, 404i32, keep_alive_u)
+                        }
+                    }
+                } else {
+                    send_empty_http(cfd, 204i32, keep_alive_u)
+                }
             } else if meta.method != 1u32 {
                 send_empty_http(cfd, 405i32, keep_alive_u)
             } else {
-                let sv: [u8] = sid_buf
-                let req_sid = if meta.sid_len > 0u32 {
-                    try { std.text.from_utf8_slice(sv[0u64..meta.sid_len.to_u64()])?.clone() } catch { _ => "" }
-                } else { "" }
                 let rv: [u8] = rx_buf
                 let body = rv[0u64..meta.body_len.to_u64()]
                 let idx_opt: Option<u64> = if req_sid.is_empty() { .None } else { find_session_idx(sessions, req_sid) }
@@ -183,29 +211,36 @@ pub fn serve_mcp_http(
                         let sbytes: [u8] = req_sid
                         serve_session_request(
                             cfd, mut sessions[idx].session, ctx_h, bin, mut overlay, overlay_path,
-                            sbytes, body, meta.enc_pref, keep_alive_u,
+                            sbytes, body, meta.enc_pref, keep_alive_u, true,
                             mut id_buf, mut tools_cache, mut tools_len, mut res_cache, mut res_len,
                         )
                     }
                     .None => {
-                        let new_sid = "bd-${std.text.show(seq)}"
-                        seq = seq + 1u64
-                        let cat = try { build_catalog()? } catch { _ => {
-                            send_empty_http(cfd, 500i32, 0u32)
-                            break
-                        }}
-                        let scfg = build_session_config(bin, overlay_path)
-                        let sess = try { mcp.Session.new(move scfg, move cat)? } catch { _ => {
-                            send_empty_http(cfd, 500i32, 0u32)
-                            break
-                        }}
-                        let nsbytes: [u8] = new_sid
-                        serve_session_request(
-                            cfd, mut sess, ctx_h, bin, mut overlay, overlay_path,
-                            nsbytes, body, meta.enc_pref, keep_alive_u,
-                            mut id_buf, mut tools_cache, mut tools_len, mut res_cache, mut res_len,
-                        )
-                        sessions.push(HttpSessionEntry { id: new_sid, session: move sess })
+                        if !req_sid.is_empty() {
+                            send_empty_http(cfd, 404i32, keep_alive_u)
+                        } else {
+                            let new_sid = "bd-${std.text.show(seq)}"
+                            seq = seq + 1u64
+                            let cat = try { build_catalog()? } catch { _ => {
+                                send_empty_http(cfd, 500i32, 0u32)
+                                break
+                            }}
+                            let scfg = build_session_config(bin, overlay_path)
+                            let sess = try { mcp.Session.new(move scfg, move cat)? } catch { _ => {
+                                send_empty_http(cfd, 500i32, 0u32)
+                                break
+                            }}
+                            let nsbytes: [u8] = new_sid
+                            serve_session_request(
+                                cfd, mut sess, ctx_h, bin, mut overlay, overlay_path,
+                                nsbytes, body, meta.enc_pref, keep_alive_u, false,
+                                mut id_buf, mut tools_cache, mut tools_len, mut res_cache, mut res_len,
+                            )
+                            if sessions.len() >= 256u64 {
+                                sessions = remove_session_at(move sessions, 0u64)
+                            }
+                            sessions.push(HttpSessionEntry { id: new_sid, session: move sess })
+                        }
                     }
                 }
             }

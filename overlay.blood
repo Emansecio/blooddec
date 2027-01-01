@@ -154,15 +154,16 @@ pub fn overlay_define_struct(mut store: OverlayStore, name: str, size: u32, fiel
     let i: u64 = 0u64
     while i < store.structs.len() {
         if store.structs[i].name == name {
+            let prev_json = std.json.encode<StructDef>(store.structs[i].clone())
             store.structs[i].size = final_size
             store.structs[i].fields = move fields
-            store.history.push(HistoryEntry { kind: "struct", addr: 0u64, prev: name.clone() })
+            store.history.push(HistoryEntry { kind: "struct_update", addr: 0u64, prev: prev_json })
             return
         }
         i = i + 1u64
     }
     store.structs.push(StructDef { name: name.clone(), size: final_size, fields: move fields })
-    store.history.push(HistoryEntry { kind: "struct", addr: 0u64, prev: name.clone() })
+    store.history.push(HistoryEntry { kind: "struct_add", addr: 0u64, prev: name.clone() })
 }
 
 pub fn overlay_add_patch(mut store: OverlayStore, addr: u64, hex: str) {
@@ -195,12 +196,43 @@ pub fn overlay_undo(mut store: OverlayStore) -> bool {
             }
             i = i + 1u64
         }
-    } else if h.kind == "struct" && !store.structs.is_empty() {
+    } else if h.kind == "struct_update" {
+        let prev_st = try { std.json.decode<StructDef>(h.prev)? } catch { _ => return false }
+        let i: u64 = 0u64
+        while i < store.structs.len() {
+            if store.structs[i].name == prev_st.name {
+                store.structs[i] = move prev_st
+                return true
+            }
+            i = i + 1u64
+        }
+        return false
+    } else if (h.kind == "struct_add" || h.kind == "struct") && !store.structs.is_empty() {
+        if !h.prev.is_empty() {
+            let kept: Vec<StructDef> = []
+            let i: u64 = 0u64
+            while i < store.structs.len() {
+                if store.structs[i].name != h.prev {
+                    kept.push(store.structs[i].clone())
+                }
+                i = i + 1u64
+            }
+            store.structs = move kept
+            return true
+        }
         try { let _ = store.structs.pop()? } catch { _ => {} }
         return true
     } else if h.kind == "patch" {
         if h.prev.is_empty() && !store.patches.is_empty() {
-            try { let _ = store.patches.pop()? } catch { _ => {} }
+            let kept: Vec<PatchEntry> = []
+            let pi: u64 = 0u64
+            while pi < store.patches.len() {
+                if store.patches[pi].addr != h.addr {
+                    kept.push(store.patches[pi].clone())
+                }
+                pi = pi + 1u64
+            }
+            store.patches = move kept
             return true
         }
         let pi: u64 = 0u64
@@ -345,4 +377,19 @@ test "overlay upsert, struct, patch, and undo" {
     assert s.patches.len() == 1u64
     assert overlay_undo(mut s)
     assert s.patches.len() == 0u64
+}
+
+test "overlay undo restores updated struct without deleting others" {
+    let s = overlay_empty()
+    overlay_define_struct(mut s, "StructA", 0u32, "x:uint32_t:0")
+    overlay_define_struct(mut s, "StructB", 0u32, "y:uint64_t:0")
+    overlay_define_struct(mut s, "StructA", 0u32, "x:uint32_t:0,z:uint32_t:4")
+    assert s.structs.len() == 2u64
+    assert s.structs[0].fields.len() == 2u64
+    assert overlay_undo(mut s)
+    assert s.structs.len() == 2u64
+    assert s.structs[0].name == "StructA" && s.structs[0].fields.len() == 1u64
+    assert s.structs[1].name == "StructB" && s.structs[1].fields.len() == 1u64
+    assert overlay_undo(mut s)
+    assert s.structs.len() == 1u64 && s.structs[0].name == "StructA"
 }

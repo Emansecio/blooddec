@@ -1522,6 +1522,7 @@ static uint8_t *pdb_read_stream(
         memcpy(buf + copied, pdb + off, take);
         copied += take;
     }
+    if (copied < stream_sz) { free(buf); return NULL; }
     return buf;
 }
 
@@ -1543,8 +1544,8 @@ int32_t bd_api_parse_pdb(
         return BD_ERR_INVALID;
     }
     uint64_t map_off = (uint64_t)blk_map_blk * blk_sz;
-    uint32_t n_dir_blks = (dir_sz + blk_sz - 1u) / blk_sz;
-    if (map_off + (uint64_t)n_dir_blks * 4u > pdb_len) return BD_ERR_INVALID;
+    uint32_t n_dir_blks = (uint32_t)(((uint64_t)dir_sz + blk_sz - 1u) / blk_sz);
+    if (map_off > pdb_len || (uint64_t)n_dir_blks * 4u > pdb_len - map_off) return BD_ERR_INVALID;
 
     uint32_t *dir_blks = (uint32_t *)malloc(n_dir_blks * 4u);
     if (!dir_blks) return BD_ERR_OOM;
@@ -1571,13 +1572,13 @@ int32_t bd_api_parse_pdb(
     for (uint32_t si = 0; si < max_streams; si++) {
         uint32_t ssz = pdb_u32(dir + 4u + si * 4u);
         if (ssz == 0 || ssz == 0xFFFFFFFFu) continue;
-        uint32_t nb = (ssz + blk_sz - 1u) / blk_sz;
-        if (pos + (uint64_t)nb * 4u > dir_sz) break;
+        uint64_t nb = ((uint64_t)ssz + (uint64_t)blk_sz - 1u) / (uint64_t)blk_sz;
+        if (nb > (uint64_t)(dir_sz - pos) / 4u) { free(dir); return BD_ERR_INVALID; }
         if (si >= 4 && ssz <= (8u << 20)) {
-            uint32_t *sb_arr = (uint32_t *)malloc(nb * 4u);
+            uint32_t *sb_arr = (uint32_t *)malloc((size_t)nb * 4u);
             if (sb_arr) {
-                for (uint32_t k = 0; k < nb; k++) sb_arr[k] = pdb_u32(dir + pos + k * 4u);
-                uint8_t *sdata = pdb_read_stream(pdb, pdb_len, blk_sz, sb_arr, nb, ssz);
+                for (uint32_t k = 0; k < (uint32_t)nb; k++) sb_arr[k] = pdb_u32(dir + pos + k * 4u);
+                uint8_t *sdata = pdb_read_stream(pdb, pdb_len, blk_sz, sb_arr, (uint32_t)nb, ssz);
                 free(sb_arr);
                 if (sdata) {
                     size_t rp = 0;
