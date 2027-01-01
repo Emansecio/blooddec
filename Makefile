@@ -11,7 +11,7 @@ LDFLAGS_GOLD = $(if $(LD_GOLD),-fuse-ld=gold,)
 
 CFLAGS_C11 := -std=c11 -O3 -march=native -Wall -Wextra -Werror -pthread
 LDFLAGS_NATIVE := -pthread -lsqlite3 -lz
-NATIVE_SRCS := native/bd_arena.c native/bd_x86_64.c native/bd_aarch64.c native/bd_riscv64.c native/bd_sleigh_isa.c native/bd_ext.c native/bd_ssa.c native/bd_struct.c native/bd_emit.c native/bd_api.c native/bd_cache.c native/bd_http.c native/bd_study.c
+NATIVE_SRCS := native/bd_arena.c native/bd_x86_64.c native/bd_aarch64.c native/bd_riscv64.c native/bd_sleigh_isa.c native/bd_ext.c native/bd_ssa.c native/bd_struct.c native/bd_emit.c native/bd_api.c native/bd_cache.c native/bd_http.c native/bd_study.c native/bd_formats.c
 OBJ_DIR := build/obj
 NATIVE_OBJS := $(patsubst native/%.c,$(OBJ_DIR)/%.o,$(NATIVE_SRCS))
 TEST_OBJ := $(OBJ_DIR)/test_native.o

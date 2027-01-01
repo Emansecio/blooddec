@@ -344,6 +344,16 @@ pub shareable extern service BdNative {
         mut out_buf: [u8],
         mut out_len: u64,
     ) -> i32 = "bd_api_trace_run"
+    fn analyze_artifact(
+        data: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "bd_api_analyze_artifact"
+    fn analyze_js(
+        data: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "bd_api_analyze_js"
 }
 
 @repr(C)

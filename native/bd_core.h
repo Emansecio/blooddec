@@ -1154,6 +1154,19 @@ int32_t bd_api_trace_run(
     uint64_t *out_len
 );
 
+// Wave 8 (Full-spectrum static artifact & JS/Electron analyzers)
+int32_t bd_api_analyze_artifact(
+    const uint8_t *data, size_t len,
+    uint8_t *out_buf, size_t out_cap,
+    uint64_t *out_len
+);
+
+int32_t bd_api_analyze_js(
+    const uint8_t *data, size_t len,
+    uint8_t *out_buf, size_t out_cap,
+    uint64_t *out_len
+);
+
 #ifdef __cplusplus
 }
 #endif

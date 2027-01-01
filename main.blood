@@ -32,6 +32,8 @@ Usage:
   blooddec call-path <bin> <from> <to> [--overlay PATH] [--max-depth N] (always JSON)
   blooddec match-funcs <binA> <binB> [--overlay PATH] [--min-score N] [--limit N] (always JSON)
   blooddec inspect-container <archive> [--extract MEMBER --out PATH] (always JSON)
+  blooddec analyze-artifact <file>                               (always JSON: JVM/DEX/.NET/ASAR/Lua/ROMs)
+  blooddec analyze-js <file.js>                                  (always JSON: imports/URLs/IPC/functions)
   blooddec verify <reconstructed.c> [--harness FILE] [--timeout MS] (always JSON)
   blooddec trace <bin> --bp SYM|0xADDR[,...] [--args STR] [--read-mem 0xADDR --mem-len N] [--max-hits N] [--timeout MS] (always JSON)
   blooddec doctor [--json]
@@ -130,6 +132,12 @@ fn subcommand_help(cmd: str) -> str {
     if cmd == "inspect-container" {
         return "blooddec inspect-container <archive> [--extract MEMBER --out PATH]\nStatically inspect ZIP/APK/JAR/IPA/MSIX/ar archives and optionally extract a member (always JSON).\nJSON keys: format, members[{name, size, compressed_size, method, kind}], total_members, native_candidates, extracted?, limitations.\n"
     }
+    if cmd == "analyze-artifact" {
+        return "blooddec analyze-artifact <file>\nStatically inspect JVM .class, Android .dex, .NET CLR PE, Electron .asar, Lua/LuaJIT bytecode, and console ROMs (GB/GBA/NDS/N64/Mega Drive/PSX/Switch) (always JSON).\n"
+    }
+    if cmd == "analyze-js" {
+        return "blooddec analyze-js <file.js>\nFast C11 static JS/Electron bundle analyzer: extracts imports, URLs, Electron IPC channels, functions, and source maps (always JSON).\nJSON keys: format, size_bytes, lines, imports[], urls[], ipc_channels[], functions[], source_maps[], limitations[].\n"
+    }
     if cmd == "verify" {
         return "blooddec verify <reconstructed.c> [--harness FILE] [--timeout MS]\nCompile and run reconstructed C + optional harness with PR_SET_NO_NEW_PRIVS and wall-clock timeout (always JSON).\nJSON keys: compiled, passed, compiler, exit_code, timed_out, stdout, stderr, elapsed_ms.\n"
     }
@@ -143,7 +151,7 @@ fn subcommand_help(cmd: str) -> str {
         return "blooddec setup [--client claude|cursor|codex|antigravity|all] [--target BIN] [--overlay PATH] [--dry-run] [--json]\nBack up existing client config (.bak) and register blooddec MCP server (use --dry-run to preview).\nJSON keys: ok, dry_run, actions[{client, config_path, status, backup_path}].\n"
     }
     if cmd == "mcp" {
-        return "blooddec mcp <bin> [--overlay PATH]\nStart MCP JSON-RPC 2.0 server over stdio (37 tools, 4 resources, 3 templates, 4 prompts).\nPass --overlay PATH to persist symbol renames, comments, signatures, structs, and patches.\n"
+        return "blooddec mcp <bin> [--overlay PATH]\nStart MCP JSON-RPC 2.0 server over stdio (39 tools, 4 resources, 3 templates, 4 prompts).\nPass --overlay PATH to persist symbol renames, comments, signatures, structs, and patches.\n"
     }
     if cmd == "mcp-http" {
         return "blooddec mcp-http <bin> [--port N] [--overlay PATH]\nStart loopback-only Streamable HTTP MCP server at http://127.0.0.1:<port>/mcp (default port=8765).\n"
@@ -503,7 +511,8 @@ fn is_known_cmd(cmd: str) -> bool {
     cmd == "strings" || cmd == "hexdump" || cmd == "search" || cmd == "find-constants" ||
     cmd == "demangle" || cmd == "diff" || cmd == "export-c" || cmd == "cache" || cmd == "batch" ||
     cmd == "annotate" || cmd == "patch" || cmd == "call-path" || cmd == "match-funcs" ||
-    cmd == "inspect-container" || cmd == "verify" || cmd == "trace" || cmd == "doctor" ||
+    cmd == "inspect-container" || cmd == "analyze-artifact" || cmd == "analyze-js" ||
+    cmd == "verify" || cmd == "trace" || cmd == "doctor" ||
     cmd == "setup" || cmd == "mcp" || cmd == "mcp-http"
 }
 
@@ -572,6 +581,22 @@ fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, 
         let (ok, out) = inspect_container_file_json(path, ext_m, out_p)
         if !ok {
             return cli_err(true, "container_error", out, 1u8)
+        }
+        std.sys.Stdio.write_out("${out}\n")?
+        return 0u8
+    }
+    if cmd == "analyze-artifact" {
+        let (ok, out) = analyze_artifact_file_json(path)
+        if !ok {
+            return cli_err(true, "artifact_error", out, 1u8)
+        }
+        std.sys.Stdio.write_out("${out}\n")?
+        return 0u8
+    }
+    if cmd == "analyze-js" {
+        let (ok, out) = analyze_js_file_json(path)
+        if !ok {
+            return cli_err(true, "js_error", out, 1u8)
         }
         std.sys.Stdio.write_out("${out}\n")?
         return 0u8

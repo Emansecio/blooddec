@@ -18,12 +18,12 @@
 
 Most reverse-engineering stacks either drag a ~520 MiB JVM + multi-second boot time (**Ghidra**) or wrap Ghidra/IDA/Hopper inside a heavy Node.js orchestrator (**REA**).
 
-**blooddec** (`0.5.0`) puts the entire native decompiler, container unpacker, structural matcher, reconstruction verifier, read-only Linux `ptrace` tracer, and MCP server into a single **`1.19 MiB`** native binary compiled from **Blood (`v0.0.28`)** and **C11**:
+**blooddec** (`0.6.0`) puts the entire native decompiler, container unpacker, non-native artifact & JS/Electron analyzer, structural matcher, reconstruction verifier, read-only Linux `ptrace` tracer, and MCP server into a single **`~1.2 MiB`** native binary compiled from **Blood (`v0.0.28`)** and **C11**:
 
 - **Zero JVM, zero Node.js, zero Docker** — cold-starts in **`1.84 ms`**, decompiles all **3,788 functions** of `libc.so.6` in **`74.35 ms`** across 4 threads at **`15.02 MB`** peak RSS.
-- **Agent-first with 100% CLI ↔ MCP parity** — **37** self-describing MCP tools (`outputSchema`, `annotations`, `initialize.instructions`), **32 KiB agent result budget** with session-retained `evidence_id` paging (`inspect_view`), explicit `limitations` metadata, anti-prompt-injection hygiene, **1-command `blooddec setup` & `blooddec doctor`**, and marketplace manifests for Claude Code, Cursor, and Codex.
+- **Agent-first with 100% CLI ↔ MCP parity** — **39** self-describing MCP tools (`outputSchema`, `annotations`, `initialize.instructions`), **32 KiB agent result budget** with session-retained `evidence_id` paging (`inspect_view`), explicit `limitations` metadata, anti-prompt-injection hygiene, **1-command `blooddec setup` & `blooddec doctor`**, and marketplace manifests for Claude Code, Cursor, and Codex.
 - **Sub-millisecond warm agent loop** — **`0.08–0.48 ms/call`** over MCP stdio (`15–23×` faster than CLI) and **`0.28–0.74 ms/call`** over loopback MCP Streamable HTTP.
-- **Complete study & reverse-engineering workflow** — 7 ISAs, 4 binary formats, DWARF v2–v5, Itanium C++ RTTI/vtables, Windows PDB MSF v7.00, shortest `call_path` BFS, two-pass stripped `match_functions`, static ZIP/APK/JAR/IPA/`ar` `inspect_container`, `verify_reconstruction`, and PIE-aware read-only `trace_run`.
+- **Full-spectrum static & dynamic study workflow** — 7 native ISAs, 4 native formats, DWARF v2–v5, Itanium C++ RTTI/vtables, Windows PDB MSF v7.00, static ZIP/APK/JAR/IPA/`ar` + Electron `.asar` + JS/Electron bundles (`analyze_js`) + JVM `.class` + Android `.dex` (with JNI hints) + `.NET` CLR PE + Lua/LuaJIT + Console ROMs (`analyze_artifact`), shortest `call_path` BFS, two-pass stripped `match_functions`, `verify_reconstruction`, and PIE-aware read-only `trace_run`.
 
 ---
 
@@ -33,17 +33,17 @@ Most reverse-engineering stacks either drag a ~520 MiB JVM + multi-second boot t
   <img src="docs/images/vs-ghidra-metrics.svg" alt="blooddec vs Ghidra performance and footprint metrics" width="100%" />
 </p>
 
-| Capability / Metric | **blooddec `0.5.0`** | **Ghidra `12.2` (Headless)** | **REA (`morluto/rea`)** |
+| Capability / Metric | **blooddec `0.6.0`** | **Ghidra `12.2` (Headless)** | **REA (`morluto/rea`)** |
 | --- | --- | --- | --- |
 | **Native Decompiler Built-In** | **Yes** (Blood + C11 arena engine) | Yes (Java + C++ SLEIGH) | **No** (requires Ghidra / IDA / Hopper / Binja) |
-| **Distribution Size** | **`1.19 MiB`** single native binary | `~520+ MiB` + JDK 21 | Node.js 22–26 + npm + external decompiler |
+| **Distribution Size** | **`~1.2 MiB`** single native binary | `~520+ MiB` + JDK 21 | Node.js 22–26 + npm + external decompiler |
 | **Cold Start (1 function)** | **`1.84 ms`** (`suite_O2`) · **`7.30 ms`** (`libc`) | `~3,000–8,000 ms` | Node startup + provider cold start |
 | **Warm Agent Call (MCP)** | **`0.080 ms`** (`suite_O2`) · **`0.479 ms`** (`libc`) | External bridge required | Wrapper overhead + provider latency |
 | **Full `libc.so.6` Batch (3,788 funcs)** | **`74.35 ms`** median (4T) | Tens of seconds to minutes | Depends on external provider |
 | **Peak Memory (RSS)** | **`3.00 MB`** (`ls`, 1T) · **`15.02 MB`** (`libc`, 4T) | `500 MB–2+ GB` JVM heap | Node heap + provider heap |
 | **Agent Budget & Retained Paging** | **Built-in** (`32 KiB` budget + `inspect_view`) | No | Built-in (`inspect_analysis_view`) |
 | **Call-Path & Stripped Matching** | **Built-in** (`call_path`, `match_functions`) | Scripting required | Built-in (delegated to provider) |
-| **Archive/Container Unpacking** | **Built-in C11** (ZIP/APK/JAR/IPA/MSIX/`ar`) | Limited | Built-in (broad non-native formats) |
+| **Containers & Non-Native Formats** | **Built-in C11** (ZIP/APK/JAR/IPA/`ar`, ASAR, JS, JVM, DEX, .NET, Lua, ROMs) | Limited | Built-in (Node.js) |
 | **Read-Only Dynamic Trace** | **Built-in Linux `ptrace`** (`~3 ms`, zero GDB/Frida) | External debugger | External GDB / Frida / Rizin |
 | **One-Command Setup & Plugins** | **`blooddec setup` + `doctor`** + Claude/Cursor/Codex | Manual | `npx rea-agents setup` + plugins |
 

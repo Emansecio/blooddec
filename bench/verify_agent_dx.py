@@ -21,7 +21,7 @@ def run(args):
 
 # 1. Exit codes & JSON error envelopes
 r = run(["--help"])
-assert r.returncode == 0 and "blooddec 0.5.0" in r.stdout and "find-constants" in r.stdout, r
+assert r.returncode == 0 and "blooddec 0.6.0" in r.stdout and "find-constants" in r.stdout, r
 
 r = run(["bogus"])
 assert r.returncode == 2 and "unknown command" in r.stderr, (r.returncode, r.stderr)
@@ -114,13 +114,13 @@ try:
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "dx", "version": "1"}}
     })
-    assert st == 200 and sid and "37 tools" in init_r["result"]["instructions"], (st, sid, init_r)
+    assert st == 200 and sid and "39 tools" in init_r["result"]["instructions"], (st, sid, init_r)
     post({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid)
 
     # Call tools/list TWICE to test both uncached build and 128 KiB static tools_cache hit!
     st1, _, tl1, sz1 = post({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, sid)
     st2, _, tl2, sz2 = post({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}, sid)
-    assert st1 == 200 and st2 == 200 and len(tl1["result"]["tools"]) == 37 and len(tl2["result"]["tools"]) == 37
+    assert st1 == 200 and st2 == 200 and len(tl1["result"]["tools"]) == 39 and len(tl2["result"]["tools"]) == 39
     assert tl1["result"]["tools"] == tl2["result"]["tools"]
 
     # Verify gzip-compressed static tools/list cache hit
@@ -131,7 +131,7 @@ try:
     gz_raw = gz_resp.read()
     assert gz_resp.status == 200 and gz_resp.getheader("Content-Encoding") == "gzip", (gz_resp.status, gz_resp.getheaders())
     gz_dec = json.loads(_gzip.decompress(gz_raw))
-    assert len(gz_dec["result"]["tools"]) == 37 and len(gz_raw) < sz1 // 4, (len(gz_raw), sz1)
+    assert len(gz_dec["result"]["tools"]) == 39 and len(gz_raw) < sz1 // 4, (len(gz_raw), sz1)
 
     st_p, _, pr_l, _ = post({"jsonrpc": "2.0", "id": 4, "method": "prompts/list", "params": {}}, sid)
     assert st_p == 200 and len(pr_l["result"]["prompts"]) == 4, pr_l

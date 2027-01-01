@@ -140,3 +140,12 @@ With `--json`, errors are written to stderr as `{"error":true,"code":"...","mess
 ### Agent Result Budget Contract (`v0.5.0`)
 - `decompile_function`, `disassemble`, `get_ir`, and `get_cfg` accept optional `detail: "auto" | "summary" | "complete"` and `max_bytes` (default `32768`).
 - Any output exceeding `max_bytes` (or requested with `detail: "summary"`) is retained in-session under `evidence_id` (`ev_N`) and returns `{truncated: true, evidence_id, total_bytes, total_lines, returned_bytes, preview, next: {tool: "inspect_view", arguments: {...}}, limitations: [...]}`.
+
+---
+
+## Wave 8 Additions (v0.6.0 — Full-Spectrum Non-Native Artifacts & JS/Electron)
+
+| # | MCP Tool | CLI Equivalent | Key Inputs | Key JSON Outputs |
+| --: | --- | --- | --- | --- |
+| 38 | `analyze_artifact` | `blooddec analyze-artifact <file>` | `path` | `format` (`jvm_class`, `android_dex`, `dotnet_clr`, `electron_asar`, `lua_bytecode`, `luajit_bytecode`, `gameboy_rom`, `gba_rom`, `nds_rom`, `n64_rom`, `mega_drive_rom`, `psx_exe`, `switch_nso`, `switch_nro`), format-specific metadata (`methods[]`, `classes[]`, `jni_hints[]`, `streams[]`, `symbols_sample[]`, `segments`, checksums), `limitations[]` |
+| 39 | `analyze_js` | `blooddec analyze-js <file.js>` | `path` | `format`, `size_bytes`, `lines`, `imports[]`, `urls[]`, `ipc_channels[]`, `functions[]`, `source_maps[]`, `limitations[]` |

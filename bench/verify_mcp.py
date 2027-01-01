@@ -69,8 +69,8 @@ with tempfile.TemporaryDirectory() as td:
     patched_bin = os.path.join(td, "suite_patched")
 
     proc, rpc, init_res = start_mcp(TARGET, ov_path)
-    assert init_res["serverInfo"]["version"] == "0.5.0", init_res
-    assert "instructions" in init_res and "37 tools" in init_res["instructions"], init_res
+    assert init_res["serverInfo"]["version"] == "0.6.0", init_res
+    assert "instructions" in init_res and "39 tools" in init_res["instructions"], init_res
     assert "UNTRUSTED TARGET EVIDENCE" in init_res["instructions"], init_res
     assert ov_path in init_res["instructions"], init_res["instructions"]
 
@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory() as td:
     tools = r_tools["result"]["tools"]
     tool_names = [t["name"] for t in tools]
     print(f"MCP tools ({len(tool_names)}): {tool_names}")
-    assert len(tool_names) == 37, f"expected 37 tools, got {len(tool_names)}"
+    assert len(tool_names) == 39, f"expected 39 tools, got {len(tool_names)}"
     for t in tools:
         assert t.get("description"), f"missing description on {t['name']}"
         assert t.get("outputSchema"), f"missing outputSchema on {t['name']}"
@@ -216,7 +216,7 @@ with tempfile.TemporaryDirectory() as td:
 
     # 2) doctor
     doc_r = call(54, "doctor", {})
-    assert doc_r["ok"] is True and doc_r["version"] == "0.5.0" and doc_r["capabilities"]["decompile_native"] is True, doc_r
+    assert doc_r["ok"] is True and doc_r["version"] == "0.6.0" and doc_r["capabilities"]["decompile_native"] is True, doc_r
 
     # 3) call_path
     cp_r = call(55, "call_path", {"from": "main", "to": "murmur_mix32", "max_depth": 16})
@@ -257,6 +257,67 @@ with tempfile.TemporaryDirectory() as td:
     tr_r = call(590, "trace_run", {"breakpoints": "murmur_mix32", "max_hits": 1, "read_mem_len": 16, "timeout_ms": 3000})
     assert tr_r["ok"] is True and tr_r["hit_count"] == 1 and tr_r["hits"][0]["regs"]["rdi"] == "0x2a", tr_r
     assert len(tr_r["hits"][0]["memory"]["hex"]) == 32, tr_r
+
+    # 8) Wave 8: analyze_artifact (JVM .class, Android .dex, Electron .asar, LuaJIT, Game Boy ROM, Switch NSO)
+    # 8a) Minimal valid JVM .class (Java 17 = major 61, class Demo extends java/lang/Object, native method foo()I)
+    cls_p = os.path.join(td, "Demo.class")
+    def utf8_cp(s):
+        b = s.encode()
+        return b"\x01" + struct.pack(">H", len(b)) + b
+    cp_bytes = (
+        utf8_cp("Demo") +                 # #1
+        b"\x07" + struct.pack(">H", 1) +  # #2 Class Demo
+        utf8_cp("java/lang/Object") +     # #3
+        b"\x07" + struct.pack(">H", 3) +  # #4 Class Object
+        utf8_cp("nativeCalc") +           # #5
+        utf8_cp("()I")                    # #6
+    )
+    jvm_bytes = (
+        b"\xca\xfe\xba\xbe" + struct.pack(">HHH", 0, 61, 7) + cp_bytes +
+        struct.pack(">HHHH", 0x0021, 2, 4, 0) + # public super, this=#2, super=#4, 0 ifaces
+        struct.pack(">H", 0) +                  # 0 fields
+        struct.pack(">HHHHHH", 1, 0x0109, 5, 6, 0, 0)[:-2] # 1 native public static method
+    )
+    open(cls_p, "wb").write(jvm_bytes)
+    aa_jvm = call(591, "analyze_artifact", {"path": cls_p})
+    assert aa_jvm["format"] == "jvm_class" and aa_jvm["this_class"] == "Demo" and aa_jvm["native_method_count"] == 1, aa_jvm
+
+    # 8b) Electron .asar
+    asar_p = os.path.join(td, "app.asar")
+    hdr_json = b'{"files":{"main.js":{"size":12,"offset":"0"}}}'
+    pad_len = (4 - (len(hdr_json) % 4)) % 4
+    asar_bytes = struct.pack("<IIII", 4, len(hdr_json) + pad_len + 8, len(hdr_json) + pad_len + 4, len(hdr_json)) + hdr_json + (b"\x00" * pad_len) + b"console.log()"
+    open(asar_p, "wb").write(asar_bytes)
+    aa_asar = call(592, "analyze_artifact", {"path": asar_p})
+    assert aa_asar["format"] == "electron_asar" and "main.js" in aa_asar["header_preview"], aa_asar
+
+    # 8c) LuaJIT & Switch NSO & Game Boy ROM
+    lj_p = os.path.join(td, "script.luac")
+    open(lj_p, "wb").write(b"\x1bLJ\x02\x02\x00\x00\x00")
+    aa_lj = call(593, "analyze_artifact", {"path": lj_p})
+    assert aa_lj["format"] == "luajit_bytecode" and aa_lj["luajit_version"] == 2 and aa_lj["stripped"] is True, aa_lj
+
+    nso_p = os.path.join(td, "main.nso")
+    open(nso_p, "wb").write(b"NSO0" + b"\x00" * 0x40)
+    aa_nso = call(594, "analyze_artifact", {"path": nso_p})
+    assert aa_nso["format"] == "switch_nso", aa_nso
+
+    # 9) Wave 8: analyze_js (Electron/JS bundle)
+    js_p = os.path.join(td, "preload.js")
+    open(js_p, "w").write(
+        'const electron = require("electron");\n'
+        'import { clip } from "./clip.mjs";\n'
+        'function sendCopy(txt) { return ipcRenderer.invoke("app:clipboard:write", txt); }\n'
+        'contextBridge.exposeInMainWorld("bridgeApi", { sendCopy });\n'
+        'fetch("https://api.example.com/v1/sync");\n'
+        '//# sourceMappingURL=preload.js.map\n'
+    )
+    aj = call(595, "analyze_js", {"path": js_p})
+    assert aj["format"] == "javascript", aj
+    assert "electron" in aj["imports"] and "./clip.mjs" in aj["imports"], aj
+    assert "app:clipboard:write" in aj["ipc_channels"] and "bridgeApi" in aj["ipc_channels"], aj
+    assert "https://api.example.com/v1/sync" in aj["urls"], aj
+    assert "sendCopy" in aj["functions"] and "preload.js.map" in aj["source_maps"], aj
 
     # Regression: strict argument validation must NOT silently swallow malformed args
     bad_list = call_raw(60, "list_functions", {"limit": "not_an_int"})

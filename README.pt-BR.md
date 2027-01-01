@@ -18,12 +18,12 @@
 
 A maioria das stacks de engenharia reversa ou arrasta uma JVM de ~520 MiB com vários segundos de boot (**Ghidra**) ou embrulha Ghidra/IDA/Hopper dentro de um orquestrador pesado em Node.js (**REA**).
 
-O **blooddec** (`0.5.0`) coloca o descompilador nativo completo, extrator de containers, matcher estrutural de funções, verificador de reconstrução C, tracer dinâmico `ptrace` read-only e servidor MCP dentro de um único binário nativo de **`1.19 MiB`** compilado em **Blood (`v0.0.28`)** e **C11**:
+O **blooddec** (`0.6.0`) coloca o descompilador nativo completo, extrator de containers, analisador estático de artefatos não-nativos e JS/Electron, matcher estrutural de funções, verificador de reconstrução C, tracer dinâmico `ptrace` read-only e servidor MCP dentro de um único binário nativo de **`~1.2 MiB`** compilado em **Blood (`v0.0.28`)** e **C11**:
 
 - **Zero JVM, zero Node.js, zero Docker** — cold start em **`1.84 ms`**, descompila todas as **3.788 funções** da `libc.so.6` em **`74.35 ms`** (4 threads) com pico de **`15.02 MB`** de RAM.
-- **Agent-first com paridade 100% CLI ↔ MCP** — **37** tools MCP autodescritivas (`outputSchema`, `annotations`, `initialize.instructions`), **budget de 32 KiB** com evidência retida e paginação por `evidence_id` (`inspect_view`), metadados explícitos de `limitations`, proteção anti-prompt-injection, **`blooddec setup` e `blooddec doctor` em 1 comando** e manifestos prontos para Claude Code, Cursor e Codex.
+- **Agent-first com paridade 100% CLI ↔ MCP** — **39** tools MCP autodescritivas (`outputSchema`, `annotations`, `initialize.instructions`), **budget de 32 KiB** com evidência retida e paginação por `evidence_id` (`inspect_view`), metadados explícitos de `limitations`, proteção anti-prompt-injection, **`blooddec setup` e `blooddec doctor` em 1 comando** e manifestos prontos para Claude Code, Cursor e Codex.
 - **Loop de agente abaixo de 1 ms** — **`0.08–0.48 ms/chamada`** via MCP stdio (`15–23×` mais rápido que CLI) e **`0.28–0.74 ms/chamada`** via MCP Streamable HTTP em loopback.
-- **Fluxo completo de estudo e engenharia reversa** — 7 arquiteturas, 4 formatos de binário, DWARF v2–v5, RTTI/vtables Itanium C++, Windows PDB MSF v7.00, `call_path` BFS, `match_functions` em duas passadas para binários stripped, `inspect_container` (ZIP/APK/JAR/IPA/`ar`), `verify_reconstruction` e `trace_run` (`ptrace` read-only com suporte a PIE).
+- **Cobertura completa estática e dinâmica** — 7 ISAs nativas, 4 formatos nativos, DWARF v2–v5, RTTI/vtables Itanium C++, Windows PDB MSF v7.00, containers ZIP/APK/JAR/IPA/`ar` + Electron `.asar` + JS/Electron (`analyze_js`) + JVM `.class` + Android `.dex` (com hints JNI) + `.NET` CLR PE + Lua/LuaJIT + ROMs de console (`analyze_artifact`), `call_path` BFS, `match_functions` em duas passadas, `verify_reconstruction` e `trace_run` (`ptrace` read-only PIE-aware).
 
 ---
 
@@ -33,17 +33,17 @@ O **blooddec** (`0.5.0`) coloca o descompilador nativo completo, extrator de con
   <img src="docs/images/vs-ghidra-metrics.svg" alt="Comparativo de performance e consumo entre blooddec e Ghidra" width="100%" />
 </p>
 
-| Capacidade / Métrica | **blooddec `0.5.0`** | **Ghidra `12.2` (Headless)** | **REA (`morluto/rea`)** |
+| Capacidade / Métrica | **blooddec `0.6.0`** | **Ghidra `12.2` (Headless)** | **REA (`morluto/rea`)** |
 | --- | --- | --- | --- |
 | **Descompilador Nativo Embutido** | **Sim** (motor arena Blood + C11) | Sim (Java + C++ SLEIGH) | **Não** (depende de Ghidra / IDA / Hopper / Binja) |
-| **Tamanho da Distribuição** | **`1.19 MiB`** binário nativo único | `~520+ MiB` + JDK 21 | Node.js 22–26 + npm + descompilador externo |
+| **Tamanho da Distribuição** | **`~1.2 MiB`** binário nativo único | `~520+ MiB` + JDK 21 | Node.js 22–26 + npm + descompilador externo |
 | **Cold Start (1 função)** | **`1.84 ms`** (`suite_O2`) · **`7.30 ms`** (`libc`) | `~3.000–8.000 ms` | Boot Node + cold start do provider |
 | **Chamada Warm de Agente (MCP)** | **`0.080 ms`** (`suite_O2`) · **`0.479 ms`** (`libc`) | Requer bridge externa | Overhead de wrapper + latência do provider |
 | **Batch `libc.so.6` (3.788 funcs)** | **`74.35 ms`** mediana (4T) | Dezenas de segundos a minutos | Depende do provider externo |
 | **Pico de Memória (RSS)** | **`3.00 MB`** (`ls`, 1T) · **`15.02 MB`** (`libc`, 4T) | `500 MB–2+ GB` heap JVM | Heap Node + heap do provider |
 | **Budget de Agente + Paginação** | **Nativo** (budget `32 KiB` + `inspect_view`) | Não | Nativo (`inspect_analysis_view`) |
 | **Call-Path & Matching Stripped** | **Nativo** (`call_path`, `match_functions`) | Exige scripting | Nativo (delegado ao provider) |
-| **Inspeção/Extração de Containers** | **Nativo em C11** (ZIP/APK/JAR/IPA/MSIX/`ar`) | Limitado | Nativo (amplo em formatos não-nativos) |
+| **Containers & Formatos Não-Nativos** | **Nativo em C11** (ZIP/APK/JAR/IPA/`ar`, ASAR, JS, JVM, DEX, .NET, Lua, ROMs) | Limitado | Nativo (Node.js) |
 | **Trace Dinâmico Read-Only** | **Nativo Linux `ptrace`** (`~3 ms`, zero GDB/Frida) | Debugger externo | GDB / Frida / Rizin externos |
 | **Setup em 1 Comando & Plugins** | **`blooddec setup` + `doctor`** + Claude/Cursor/Codex | Manual | `npx rea-agents setup` + plugins |
 

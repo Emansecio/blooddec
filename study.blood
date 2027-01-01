@@ -843,3 +843,61 @@ pub fn trace_binary_json(
     let s = try { std.text.from_utf8_slice(bv[0u64..out_len])? } catch { _ => "{}" }
     (true, s)
 }
+
+// ============================================================================
+// Wave 8: Full-Spectrum Static Artifact & JS/Electron Analyzers
+// ============================================================================
+
+pub fn analyze_artifact_file_json(path: str) -> (bool, str) needs { std.sys.Fs, BdNative } {
+    let data = try { std.sys.Fs.read(path)? } catch { _ => {
+        return (false, "failed to read artifact file: ${path}")
+    }}
+    let cap: u64 = 65536u64
+    let out_buf = Vec.filled<u8>(cap, 0u8)
+    let out_len: u64 = 0u64
+    let rc = BdNative.analyze_artifact(data, mut out_buf, mut out_len)
+    if rc == -2i32 && out_len > cap && out_len <= 16777216u64 {
+        let big = Vec.filled<u8>(out_len + 64u64, 0u8)
+        let out_len2: u64 = 0u64
+        let rc2 = BdNative.analyze_artifact(data, mut big, mut out_len2)
+        if rc2 == 0i32 && out_len2 <= big.len() {
+            let bv: [u8] = big
+            let s = try { std.text.from_utf8_slice(bv[0u64..out_len2])? } catch { _ => "{}" }
+            return (true, s)
+        }
+        return (false, "artifact analysis buffer error")
+    }
+    if rc != 0i32 || out_len > out_buf.len() {
+        return (false, "artifact analysis failed")
+    }
+    let bv: [u8] = out_buf
+    let s = try { std.text.from_utf8_slice(bv[0u64..out_len])? } catch { _ => "{}" }
+    (true, s)
+}
+
+pub fn analyze_js_file_json(path: str) -> (bool, str) needs { std.sys.Fs, BdNative } {
+    let data = try { std.sys.Fs.read(path)? } catch { _ => {
+        return (false, "failed to read JS file: ${path}")
+    }}
+    let cap: u64 = 65536u64
+    let out_buf = Vec.filled<u8>(cap, 0u8)
+    let out_len: u64 = 0u64
+    let rc = BdNative.analyze_js(data, mut out_buf, mut out_len)
+    if rc == -2i32 && out_len > cap && out_len <= 16777216u64 {
+        let big = Vec.filled<u8>(out_len + 64u64, 0u8)
+        let out_len2: u64 = 0u64
+        let rc2 = BdNative.analyze_js(data, mut big, mut out_len2)
+        if rc2 == 0i32 && out_len2 <= big.len() {
+            let bv: [u8] = big
+            let s = try { std.text.from_utf8_slice(bv[0u64..out_len2])? } catch { _ => "{}" }
+            return (true, s)
+        }
+        return (false, "js analysis buffer error")
+    }
+    if rc != 0i32 || out_len > out_buf.len() {
+        return (false, "js analysis failed")
+    }
+    let bv: [u8] = out_buf
+    let s = try { std.text.from_utf8_slice(bv[0u64..out_len])? } catch { _ => "{}" }
+    (true, s)
+}

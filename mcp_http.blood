@@ -148,7 +148,7 @@ pub fn serve_mcp_http(
         return false
     }
     defer BdNative.http_close(lfd)
-    std.sys.Stdio.eprintln("blooddec ${BLOODDEC_VERSION} mcp-http listening on http://127.0.0.1:${std.text.show(port.to_u64())}/mcp (keep-alive, gzip/deflate, 37 tools, 4 resources, 3 templates, 4 prompts)")
+    std.sys.Stdio.eprintln("blooddec ${BLOODDEC_VERSION} mcp-http listening on http://127.0.0.1:${std.text.show(port.to_u64())}/mcp (keep-alive, gzip/deflate, 39 tools, 4 resources, 3 templates, 4 prompts)")
 
     let rx_buf = Vec.filled<u8>(262144u64, 0u8)
     let sid_buf = Vec.filled<u8>(64u64, 0u8)
