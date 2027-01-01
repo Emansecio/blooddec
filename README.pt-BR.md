@@ -55,8 +55,8 @@ O **blooddec** (`0.6.0`) coloca o descompilador nativo completo, extrator de con
   <img src="docs/images/architecture-flow.svg" alt="Pipeline de arquitetura do blooddec" width="100%" />
 </p>
 
-1. **Ingestão de Containers e Binários (`native/bd_study.c`, `binary.blood`, `native/bd_ext.c`)** — Abre arquivos ZIP/APK/JAR/IPA/`ar` estaticamente, lê `ELF64`, `ELF32 (LE/BE)`, `PE32/PE32+` e `Mach-O 64` direto da memória e recupera DWARF v2–v5, RTTI/vtables Itanium C++ e Windows PDB MSF v7.00.
-2. **Camada Segura em Blood (`*.blood`)** — Blood coordena a CLI (`34` comandos), overlays não-destrutivos (`overlay.blood`), cache SQLite (`cache.blood`), paginação de evidência retida (`evidence.blood`), call-path/matching/setup (`study.blood`) e os dois servidores MCP (`mcp_server.blood`, `mcp_http.blood`).
+1. **Ingestão de Containers, Não-Nativos e Binários (`native/bd_study.c`, `native/bd_formats.c`, `binary.blood`, `native/bd_ext.c`)** — Abre arquivos ZIP/APK/JAR/IPA/`ar` e analisa JVM `.class`, Android `.dex`, `.NET` CLR PE, Electron `.asar`/JS, Lua/LuaJIT e ROMs de console via `mmap` zero-copy, lê `ELF64`, `ELF32 (LE/BE)`, `PE32/PE32+` e `Mach-O 64` direto da memória e recupera DWARF v2–v5, RTTI/vtables Itanium C++ e Windows PDB MSF v7.00.
+2. **Camada Segura em Blood (`*.blood`)** — Blood coordena a CLI (`36` subcomandos + `help`), overlays não-destrutivos (`overlay.blood`), cache SQLite (`cache.blood`), paginação de evidência retida (`evidence.blood`), call-path/matching/setup (`study.blood`) e os dois servidores MCP (`mcp_server.blood`, `mcp_http.blood`).
 3. **Motor C11 em Bump Arena (`native/`)** — Arena dedicada por função (`bd_arena.c`) faz lifting (`x86-64/32`, `AArch64`, `RV64IM` e SLEIGH `ARM32`/`MIPS32`/`PPC32`), SSA (`bd_ssa.c`), estruturação de fluxo (`bd_struct.c`) e emissão C limpa (`bd_emit.c`).
 4. **Verificação e Observação (`native/bd_study.c`)** — Compila e testa C reconstruído (`verify_reconstruction`) e captura snapshots `ptrace` read-only de registradores/memória com suporte a PIE (`trace_run`), usando `PR_SET_NO_NEW_PRIVS` e timeout rígido.
 
@@ -90,7 +90,7 @@ O **blooddec** (`0.6.0`) coloca o descompilador nativo completo, extrator de con
 ./build/blooddec setup --client claude --target /caminho/para/alvo.bin --overlay /caminho/para/alvo.overlay.json
 ```
 
-Skill embarcada e contratos completos (37 tools MCP / 34 comandos CLI): [`skills/blooddec/SKILL.md`](skills/blooddec/SKILL.md) e [`skills/blooddec/references/contracts.md`](skills/blooddec/references/contracts.md).
+Skill embarcada e contratos completos (39 tools MCP / 36 comandos CLI): [`skills/blooddec/SKILL.md`](skills/blooddec/SKILL.md) e [`skills/blooddec/references/contracts.md`](skills/blooddec/references/contracts.md).
 
 ---
 
@@ -100,7 +100,8 @@ Skill embarcada e contratos completos (37 tools MCP / 34 comandos CLI): [`skills
 | --- | --- |
 | **Arquiteturas (7)** | `x86-64`, `x86-32` (`cdecl32`), `AArch64`, `RV64IM` (+ RVC básico), `MIPS32`, `PPC32`, `ARM32` |
 | **Formatos de Binário (4)** | `ELF64`, `ELF32 (LE/BE)`, `PE32 / PE32+`, `Mach-O 64` |
-| **Containers (Estático)** | `ZIP`, `APK`, `JAR`, `IPA`, `MSIX`, Unix `ar` (`.a`) com extração de membros |
+| **Containers (Estático)** | `ZIP`, `APK`, `JAR`, `IPA`, `MSIX`, Unix `ar` (`.a`), Electron `.asar` com extração de membros |
+| **Não-Nativos & Gerenciados** | JVM `.class`, Android `.dex` (com hints JNI), `.NET` CLR PE, JS/Electron (`analyze_js`), bytecode Lua/LuaJIT, ROMs de console (GB/GBA/NDS/N64/Mega Drive/PSX/Switch) |
 | **Debug & Metadados** | DWARF v2–v5 (`.debug_line`, `.debug_info`), demangling Itanium C++ & RTTI/vtables, Windows PDB MSF v7.00 |
 | **Estudo & Verificação** | Decompile, Disasm, IR raw/opt, CFG, Callgraph, Call-Path BFS, Xrefs, Strings, Busca de Constantes, Diff de Binários, Matching Estrutural Stripped, Overlays + Patching, Export Projeto C, Verify C Reconstruído, Trace `ptrace` Read-Only, Batch Paralelo, Cache SQLite |
 
@@ -108,15 +109,15 @@ Skill embarcada e contratos completos (37 tools MCP / 34 comandos CLI): [`skills
 
 ## Build e Verificação
 
-Requisitos: Blood `v0.0.28` (`~/.local/blood/blood`), `clang` (ou `gcc`), `libsqlite3-dev`, `zlib1g-dev`, `python3`.
+Requisitos: Blood `v0.0.28` (`~/.local/blood/blood`), `clang` (ou `gcc`), `libsqlite3-dev`, `zlib1g-dev`, `python3`. `Makefile` auto-paralelo (`-j$(nproc)`, `-pipe`, `--offline`, alvos incrementais).
 
 ```bash
 make check          # Checagem rápida de tipos/borrow do Blood
 make test           # Testes unitários C11 (-Wall -Wextra -Werror) + testes Blood
-make build          # Binário nativo otimizado -> build/blooddec (~1.19 MiB)
+make build          # Binário nativo otimizado -> build/blooddec (~1.22 MiB; ~1,5s clean warm, 14 ms no-op)
 make roundtrip      # Descompila suite_O0 & suite_O2 -> recompila C -> valida saída exata
-make mcp-verify     # Verifica as 37 tools MCP, 4 resources, 3 templates, 4 prompts, budget e erros
-make agent-verify   # Verifica exit codes CLI, erros JSON, --help, Waves 1-3 e MCP HTTP
+make mcp-verify     # Verifica as 39 tools MCP, 4 resources, 3 templates, 4 prompts, budget e erros
+make agent-verify   # Verifica exit codes CLI, erros JSON, --help, Waves 1-8 e MCP HTTP
 make bench          # Benchmarks de latência, throughput, paralelismo e pico de RSS
 ```
 
@@ -126,21 +127,21 @@ make bench          # Benchmarks de latência, throughput, paralelismo e pico de
 
 ```text
 blooddec/
-├── main.blood                  # Entrypoint CLI (34 subcomandos, exit codes 0/1/2)
+├── main.blood                  # Entrypoint CLI (36 subcomandos + help, exit codes 0/1/2)
 ├── engine.blood                # Ponte FFI Blood <-> C11 e orquestração em batch
 ├── binary.blood                # Loader ELF/PE/Mach-O, tabela de símbolos e disassembly
 ├── overlay.blood               # Overlays JSON não-destrutivos (structs, renames, patches, undo)
 ├── cache.blood                 # Cache SQLite de descompilação
 ├── evidence.blood              # Budget 32 KiB, paginação de evidência retida e limitations
-├── study.blood                 # doctor, setup, call-path BFS, match-funcs, container, verify, trace
-├── mcp_server.blood            # Servidor MCP stdio JSON-RPC (37 tools, resources, prompts)
+├── study.blood                 # doctor, setup, call-path BFS, match-funcs, container, formats, verify, trace
+├── mcp_server.blood            # Servidor MCP stdio JSON-RPC (39 tools, resources, prompts)
 ├── mcp_http.blood              # Servidor MCP Streamable HTTP em loopback (keep-alive + gzip)
-├── native/                     # Motor C11 em arena (decoders, SSA, structuring, C emitter, HTTP, study/ptrace)
-├── skills/blooddec/            # Skill embarcada para agentes + contratos das 37 tools/34 cmds
+├── native/                     # Motor C11 em arena (decoders, SSA, structuring, C emitter, HTTP, study/ptrace, formats)
+├── skills/blooddec/            # Skill embarcada para agentes + contratos das 39 tools/36 cmds
 ├── .claude-plugin/             # Manifesto de plugin Claude Code
 ├── .cursor-plugin/             # Manifesto de plugin Cursor
 ├── .codex-plugin/              # Manifesto de plugin Codex
-├── bench/                      # Testes de roundtrip, MCP, Agent-DX, Wave 5 e benchmarks
+├── bench/                      # Testes de roundtrip, MCP, Agent-DX e benchmarks
 └── docs/                       # Emblema Godzilla, banners SVG e showcases educacionais
 ```
 

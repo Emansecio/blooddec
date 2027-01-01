@@ -55,8 +55,8 @@ Most reverse-engineering stacks either drag a ~520 MiB JVM + multi-second boot t
   <img src="docs/images/architecture-flow.svg" alt="blooddec architecture pipeline" width="100%" />
 </p>
 
-1. **Container & Binary Ingestion (`native/bd_study.c`, `binary.blood`, `native/bd_ext.c`)** — Unpacks ZIP/APK/JAR/IPA/`ar` archives statically, parses `ELF64`, `ELF32 (LE/BE)`, `PE32/PE32+`, and `Mach-O 64` from memory, and auto-recovers DWARF v2–v5, Itanium C++ RTTI/vtables, and Windows PDB MSF v7.00.
-2. **Memory-Safe Control Plane (`*.blood`)** — Blood manages CLI dispatch (`34` commands), non-destructive overlays (`overlay.blood`), SQLite caching (`cache.blood`), session-retained evidence paging (`evidence.blood`), call-path/matching/setup (`study.blood`), and both MCP servers (`mcp_server.blood`, `mcp_http.blood`).
+1. **Container, Non-Native & Binary Ingestion (`native/bd_study.c`, `native/bd_formats.c`, `binary.blood`, `native/bd_ext.c`)** — Unpacks ZIP/APK/JAR/IPA/`ar` archives and analyzes JVM `.class`, Android `.dex`, `.NET` CLR PE, Electron `.asar`/JS, Lua/LuaJIT, and Console ROMs via zero-copy `mmap`, parses `ELF64`, `ELF32 (LE/BE)`, `PE32/PE32+`, and `Mach-O 64` from memory, and auto-recovers DWARF v2–v5, Itanium C++ RTTI/vtables, and Windows PDB MSF v7.00.
+2. **Memory-Safe Control Plane (`*.blood`)** — Blood manages CLI dispatch (`36` subcommands + `help`), non-destructive overlays (`overlay.blood`), SQLite caching (`cache.blood`), session-retained evidence paging (`evidence.blood`), call-path/matching/setup (`study.blood`), and both MCP servers (`mcp_server.blood`, `mcp_http.blood`).
 3. **Zero-Overhead C11 Arena Engine (`native/`)** — Per-function bump arena (`bd_arena.c`) lifts machine code (`x86-64/32`, `AArch64`, `RV64IM`, and SLEIGH `ARM32`/`MIPS32`/`PPC32`) through SSA optimization (`bd_ssa.c`), control-flow structuring (`bd_struct.c`), and clean C emission (`bd_emit.c`).
 4. **Verify & Observe (`native/bd_study.c`)** — Compiles and tests reconstructed C (`verify_reconstruction`) and captures PIE-aware read-only `ptrace` register/memory snapshots (`trace_run`) with `PR_SET_NO_NEW_PRIVS` and strict wall-clock timeouts.
 
@@ -90,7 +90,7 @@ Most reverse-engineering stacks either drag a ~520 MiB JVM + multi-second boot t
 ./build/blooddec setup --client claude --target /path/to/target.bin --overlay /path/to/target.overlay.json
 ```
 
-Bundled skill & full 37-tool / 34-command I/O contracts: [`skills/blooddec/SKILL.md`](skills/blooddec/SKILL.md) and [`skills/blooddec/references/contracts.md`](skills/blooddec/references/contracts.md).
+Bundled skill & full 39-tool / 36-command I/O contracts: [`skills/blooddec/SKILL.md`](skills/blooddec/SKILL.md) and [`skills/blooddec/references/contracts.md`](skills/blooddec/references/contracts.md).
 
 ---
 
@@ -100,7 +100,8 @@ Bundled skill & full 37-tool / 34-command I/O contracts: [`skills/blooddec/SKILL
 | --- | --- |
 | **Architectures (7)** | `x86-64`, `x86-32` (`cdecl32`), `AArch64`, `RV64IM` (+ basic RVC), `MIPS32`, `PPC32`, `ARM32` |
 | **Binary Formats (4)** | `ELF64`, `ELF32 (LE/BE)`, `PE32 / PE32+`, `Mach-O 64` |
-| **Containers (Static)** | `ZIP`, `APK`, `JAR`, `IPA`, `MSIX`, Unix `ar` (`.a`) with member extraction |
+| **Containers (Static)** | `ZIP`, `APK`, `JAR`, `IPA`, `MSIX`, Unix `ar` (`.a`), Electron `.asar` with member extraction |
+| **Non-Native & Managed** | JVM `.class`, Android `.dex` (with JNI hints), `.NET` CLR PE, JS/Electron (`analyze_js`), Lua/LuaJIT bytecode, Console ROMs (GB/GBA/NDS/N64/Mega Drive/PSX/Switch) |
 | **Debug & Metadata** | DWARF v2–v5 (`.debug_line`, `.debug_info`), Itanium C++ demangling & RTTI/vtables, Windows PDB MSF v7.00 |
 | **Study & Verification** | Decompile, Disasm, Raw/Opt IR, CFG, Callgraph, Call-Path BFS, Xrefs, Strings, Constant Search, Binary Diff, Stripped Function Matching, Overlays + Patching, Export C Project, Verify Reconstructed C, Read-Only `ptrace` Trace, Parallel Batch, SQLite Cache |
 
@@ -108,15 +109,15 @@ Bundled skill & full 37-tool / 34-command I/O contracts: [`skills/blooddec/SKILL
 
 ## Build & Verify
 
-Requirements: Blood `v0.0.28` (`~/.local/blood/blood`), `clang` (or `gcc`), `libsqlite3-dev`, `zlib1g-dev`, `python3`.
+Requirements: Blood `v0.0.28` (`~/.local/blood/blood`), `clang` (or `gcc`), `libsqlite3-dev`, `zlib1g-dev`, `python3`. Auto-parallel `Makefile` (`-j$(nproc)`, `-pipe`, `--offline`, incremental targets).
 
 ```bash
 make check          # Fast Blood type/borrow check
 make test           # C11 native unit tests (-Wall -Wextra -Werror) + Blood tests
-make build          # Optimized native binary -> build/blooddec (~1.19 MiB)
+make build          # Optimized native binary -> build/blooddec (~1.22 MiB; ~1.5s warm clean, 14 ms no-op)
 make roundtrip      # Decompile suite_O0 & suite_O2 -> recompile C -> assert exact output
-make mcp-verify     # Verify all 37 MCP tools, 4 resources, 3 templates, 4 prompts, budget paging & errors
-make agent-verify   # Verify CLI exit codes, JSON errors, subcommand --help, Waves 1-3 & MCP HTTP
+make mcp-verify     # Verify all 39 MCP tools, 4 resources, 3 templates, 4 prompts, budget paging & errors
+make agent-verify   # Verify CLI exit codes, JSON errors, subcommand --help, Waves 1-8 & MCP HTTP
 make bench          # Latency, throughput, parallel scaling & peak RSS benchmarks
 ```
 
@@ -126,21 +127,21 @@ make bench          # Latency, throughput, parallel scaling & peak RSS benchmark
 
 ```text
 blooddec/
-├── main.blood                  # CLI entrypoint (34 subcommands, exit codes 0/1/2)
+├── main.blood                  # CLI entrypoint (36 subcommands + help, exit codes 0/1/2)
 ├── engine.blood                # Blood <-> C11 FFI bridge and batch orchestration
 ├── binary.blood                # ELF/PE/Mach-O loader, symbol table & disassembly routing
 ├── overlay.blood               # Non-destructive JSON overlays (structs, renames, patches, undo)
 ├── cache.blood                 # SQLite decompilation cache
 ├── evidence.blood              # 32 KiB agent budgeter, retained evidence paging & limitations
-├── study.blood                 # doctor, setup, call-path BFS, two-pass match-funcs, container, verify, trace
-├── mcp_server.blood            # MCP stdio JSON-RPC server (37 tools, resources, prompts)
+├── study.blood                 # doctor, setup, call-path BFS, two-pass match-funcs, container, formats, verify, trace
+├── mcp_server.blood            # MCP stdio JSON-RPC server (39 tools, resources, prompts)
 ├── mcp_http.blood              # Loopback MCP Streamable HTTP server (keep-alive + gzip)
-├── native/                     # C11 arena engine (decoders, SSA, structuring, C emitter, HTTP, study/ptrace)
-├── skills/blooddec/            # Bundled AI agent skill + full 37-tool/34-cmd contracts
+├── native/                     # C11 arena engine (decoders, SSA, structuring, C emitter, HTTP, study/ptrace, formats)
+├── skills/blooddec/            # Bundled AI agent skill + full 39-tool/36-cmd contracts
 ├── .claude-plugin/             # Claude Code marketplace plugin manifest
 ├── .cursor-plugin/             # Cursor marketplace plugin manifest
 ├── .codex-plugin/              # Codex marketplace plugin manifest
-├── bench/                      # Roundtrip, MCP, Agent-DX, Wave 5 & performance benchmarks
+├── bench/                      # Roundtrip, MCP, Agent-DX & performance benchmarks
 └── docs/                       # Godzilla emblem, SVG banners & reproducible educational showcases
 ```
 
