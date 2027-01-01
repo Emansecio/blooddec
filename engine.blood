@@ -26,6 +26,7 @@ pub const MODE_IR_RAW: i32 = 5i32
 pub const MODE_IR_JSON: i32 = 6i32
 pub const MODE_CFG_MERMAID: i32 = 7i32
 pub const MODE_CFG_JSON: i32 = 8i32
+pub const MODE_IR_RAW_JSON: i32 = 9i32
 
 @repr(C)
 @derive(Copy)

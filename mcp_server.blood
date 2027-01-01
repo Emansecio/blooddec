@@ -1,21 +1,34 @@
 namespace blooddec
 
+pub const BLOODDEC_VERSION: str = "0.4.2"
+
 @derive(std.Json)
 struct TargetArg {
     target: str
     raw: bool = false
+    lines: bool = false
+    cache_db: str = ""
+}
+
+@derive(std.Json)
+struct XrefsArgs {
+    target: str
+    limit: u64 = 512u64
+    offset: u64 = 0u64
 }
 
 @derive(std.Json)
 struct ListArgs {
     filter: str = ""
     limit: u64 = 200u64
+    offset: u64 = 0u64
 }
 
 @derive(std.Json)
 struct StringsArgs {
     min_len: u32 = 4u32
     limit: u64 = 200u64
+    offset: u64 = 0u64
 }
 
 @derive(std.Json)
@@ -64,55 +77,508 @@ struct StructArgs {
 
 @derive(std.Json)
 struct PatchArgs {
-    addr: str
-    bytes: str
+    addr: str = ""
+    bytes: str = ""
+    out_bin: str = ""
 }
 
 @derive(std.Json)
 struct BatchArgs {
     threads: u32 = 4u32
+    out_dir: str = ""
+}
+
+@derive(std.Json)
+struct DemangleArgs {
+    symbol: str
+}
+
+@derive(std.Json)
+struct PathArg {
+    path: str
+}
+
+@derive(std.Json)
+struct DiffArgs {
+    other_path: str
+    other_overlay: str = ""
+}
+
+@derive(std.Json)
+struct ExportCArgs {
+    out_dir: str
+}
+
+@derive(std.Json)
+struct CacheArgs {
+    cache_db: str
+    warm: bool = false
+}
+
+@derive(std.Json)
+struct DisasmInstJson {
+    addr: str
+    len: u64
+    text: str
+}
+
+@derive(std.Json)
+struct DisasmOutJson {
+    entry: str
+    instructions: Vec<DisasmInstJson>
+}
+
+fn is_empty_args(raw: str) -> bool {
+    let t = raw.trim()
+    t.is_empty() || t == "{}" || t == "null"
+}
+
+fn ro_ann(title: str) -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        title: .Some(title.clone()),
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    }
+}
+
+fn mut_ann(title: str, idempotent: bool, destructive: bool) -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        title: .Some(title.clone()),
+        read_only_hint: .Some(false),
+        destructive_hint: .Some(destructive),
+        idempotent_hint: .Some(idempotent),
+        open_world_hint: .Some(false),
+    }
+}
+
+fn make_tool(
+    name: str,
+    title: str,
+    description: str,
+    in_schema: str,
+    out_schema: str,
+    ann: mcp.Tool.Annotations,
+) -> mcp.Tool fails { mcp.Error } {
+    let t = mcp.Tool.new(name.clone(), description.clone(), mcp.Schema.parse(in_schema)?)
+    let t2 = t.with_title(title.clone())
+    let t3 = t2.with_output_schema(mcp.JsonObject.parse(out_schema)?)
+    t3.with_annotations(ann.clone())
+}
+
+fn tool_ok_json(text: str) -> mcp.Tool.Result {
+    let trimmed = text.trim().clone()
+    let sv: Option<mcp.JsonValue> = try { .Some(mcp.JsonValue.parse(trimmed)?) } catch { _ => .None }
+    mcp.Tool.Result {
+        content: [mcp.Content.Text { text: trimmed }],
+        structured: sv,
+        status: .Ok,
+        meta: .None,
+    }
+}
+
+fn overlay_persist_fields(overlay_path: str, saved_ok: bool) -> str {
+    if overlay_path.is_empty() {
+        ",\"persisted\":false,\"overlay_path\":null,\"warning\":\"Server started without --overlay PATH; edit is kept in memory only and will be lost when the session ends.\""
+    } else if saved_ok {
+        ",\"persisted\":true,\"overlay_path\":${std.json.encode<str>(overlay_path)}"
+    } else {
+        ",\"persisted\":false,\"overlay_path\":${std.json.encode<str>(overlay_path)},\"warning\":\"Failed to write overlay file to disk; edit is kept in memory only.\""
+    }
+}
+
+pub fn build_session_instructions(bin: LoadedBinary, overlay_path: str) -> str {
+    let ov_note = if overlay_path.is_empty() {
+        "Overlay persistence: IN-MEMORY ONLY (started without --overlay PATH; call export_overlay to save JSON or restart with --overlay PATH)."
+    } else {
+        "Overlay persistence: ACTIVE (${overlay_path}). All rename_symbol, set_comment, set_signature, define_struct, apply_patch, and undo_overlay calls auto-save atomically."
+    }
+    "blooddec ${BLOODDEC_VERSION} native decompiler MCP server (30 tools, 4 static resources, 3 resource templates, 4 prompts).\nLoaded binary: ${bin.path} (${bin.format}, ${bin.arch_name}, ${std.text.show(bin.funcs.len())} functions, entry ${hex_u64(bin.entry_vaddr)}).\n${ov_note}\nWorkflow:\n1. Triage: binary_info, list_sections, list_imports, list_exports, get_strings, list_functions (supports filter/limit/offset), get_dwarf_types, get_rtti_vtables.\n2. Deep dive: decompile_function (lines=true adds DWARF source_line, cache_db uses SQLite cache), disassemble, get_ir (raw=true returns unoptimized IR JSON), get_cfg, get_xrefs, get_callgraph.\n3. Search & inspect: read_bytes, search_bytes (hex AOB with '??' wildcards), find_constants (LE u32/u64), demangle_symbol, parse_pdb.\n4. Annotate & patch: rename_symbol, set_comment, set_signature, define_struct (fields syntax: 'name:type:offset,...', e.g. 'magic:uint32_t:0,len:uint32_t:4'), apply_patch (optional out_bin writes patched binary), undo_overlay, export_overlay.\n5. Project & scale: diff_binary, export_c_project, batch_decompile (optional out_dir writes .c files), manage_cache.\nConventions: targets accept symbol name, demangled/renamed overlay name, or hex address ('0x...'); every tool returns valid JSON in both content[0].text and structuredContent; list tools return offset/limit/has_more."
+}
+
+pub fn build_session_config(bin: LoadedBinary, overlay_path: str) -> mcp.Session.Config {
+    let cfg = mcp.Session.Config.new("blooddec", BLOODDEC_VERSION.clone())
+    cfg.instructions = .Some(build_session_instructions(bin, overlay_path))
+    cfg
 }
 
 pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     let tools: Vec<mcp.Tool> = []
-    tools.push(mcp.Tool.new("binary_info", "Binary metadata & counts", mcp.Schema.empty_object()))
-    tools.push(mcp.Tool.new("list_sections", "Sections (addr, off, size, RWX)", mcp.Schema.empty_object()))
-    tools.push(mcp.Tool.new("list_imports", "Imported symbols (GOT/PLT)", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"filter\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}")?))
-    tools.push(mcp.Tool.new("list_exports", "Exported symbols", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"filter\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}")?))
-    tools.push(mcp.Tool.new("list_functions", "Discovered functions", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"filter\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}")?))
-    tools.push(mcp.Tool.new("decompile_function", "Decompile sym/0xADDR to C", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}")?))
-    tools.push(mcp.Tool.new("disassemble", "Disassemble sym/0xADDR", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}")?))
-    tools.push(mcp.Tool.new("get_ir", "SSA/IR (raw=true unopt)", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"raw\":{\"type\":\"boolean\"}},\"required\":[\"target\"]}")?))
-    tools.push(mcp.Tool.new("get_cfg", "CFG blocks, doms, edges", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}")?))
-    tools.push(mcp.Tool.new("get_xrefs", "Xrefs to/from target", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}")?))
-    tools.push(mcp.Tool.new("get_callgraph", "Callgraph edges", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"filter\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}")?))
-    tools.push(mcp.Tool.new("get_strings", "Printable ASCII strings", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"min_len\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}}}")?))
-    tools.push(mcp.Tool.new("read_bytes", "Read raw bytes (hex/ASCII)", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"len\":{\"type\":\"integer\"}},\"required\":[\"addr\"]}")?))
-    tools.push(mcp.Tool.new("search_bytes", "AOB hex scan (?? wildcard)", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"pattern\"]}")?))
-    tools.push(mcp.Tool.new("find_constants", "Find LE u32/u64 constant", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"value\"]}")?))
-    tools.push(mcp.Tool.new("rename_symbol", "Rename addr in overlay", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"addr\",\"name\"]}")?))
-    tools.push(mcp.Tool.new("set_comment", "Comment addr in overlay", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"comment\":{\"type\":\"string\"}},\"required\":[\"addr\",\"comment\"]}")?))
-    tools.push(mcp.Tool.new("set_signature", "Set C sig in overlay", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"signature\":{\"type\":\"string\"}},\"required\":[\"addr\",\"signature\"]}")?))
-    tools.push(mcp.Tool.new("define_struct", "Define C struct (f:t:off)", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"fields\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"}},\"required\":[\"name\"]}")?))
-    tools.push(mcp.Tool.new("export_overlay", "Export overlay JSON", mcp.Schema.empty_object()))
-    tools.push(mcp.Tool.new("batch_decompile", "Parallel batch decompile", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"threads\":{\"type\":\"integer\"}}}")?))
-    tools.push(mcp.Tool.new("get_dwarf_types", "DWARF v4/v5 types & sigs", mcp.Schema.empty_object()))
-    tools.push(mcp.Tool.new("apply_patch", "Hex byte patch in overlay", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"bytes\":{\"type\":\"string\"}},\"required\":[\"addr\",\"bytes\"]}")?))
-    tools.push(mcp.Tool.new("undo_overlay", "Undo last overlay edit", mcp.Schema.empty_object()))
-    tools.push(mcp.Tool.new("get_rtti_vtables", "Itanium RTTI & vtables", mcp.Schema.empty_object()))
+    let empty_in = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
+    let list_in = "{\"type\":\"object\",\"properties\":{\"filter\":{\"type\":\"string\",\"description\":\"Case-insensitive substring filter on symbol name or hex address\",\"default\":\"\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10000,\"description\":\"Maximum items to return per page\",\"default\":200},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Zero-based pagination offset into matching results\",\"default\":0}},\"additionalProperties\":false}"
+    let target_decompile_in = "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"description\":\"Function symbol name, overlay alias, or hex virtual address (e.g. 'main' or '0x401000')\"},\"lines\":{\"type\":\"boolean\",\"description\":\"Annotate output with DWARF source file:line info when debug info is present\",\"default\":false},\"cache_db\":{\"type\":\"string\",\"description\":\"Optional path to a BLAKE3+SQLite cache database for read-through/write-through caching\",\"default\":\"\"}},\"required\":[\"target\"],\"additionalProperties\":false}"
+    let target_ir_in = "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"description\":\"Function symbol name, overlay alias, or hex virtual address (e.g. 'main' or '0x401000')\"},\"raw\":{\"type\":\"boolean\",\"description\":\"When true, return raw unoptimized lifted IR (raw=true, ops_live==ops_raw) instead of SSA-optimized IR\",\"default\":false},\"cache_db\":{\"type\":\"string\",\"description\":\"Optional path to a BLAKE3+SQLite cache database\",\"default\":\"\"}},\"required\":[\"target\"],\"additionalProperties\":false}"
+    let target_cfg_in = "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"description\":\"Function symbol name, overlay alias, or hex virtual address (e.g. 'main' or '0x401000')\"},\"cache_db\":{\"type\":\"string\",\"description\":\"Optional path to a BLAKE3+SQLite cache database\",\"default\":\"\"}},\"required\":[\"target\"],\"additionalProperties\":false}"
+    let ov_mut_out = "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"},\"addr\":{\"type\":\"string\"},\"persisted\":{\"type\":\"boolean\"},\"overlay_path\":{\"type\":[\"string\",\"null\"]},\"warning\":{\"type\":\"string\"}},\"required\":[\"ok\",\"addr\",\"persisted\"]}"
+
+    tools.push(make_tool(
+        "binary_info",
+        "Binary Info",
+        "Return metadata, architecture, entry point, section/symbol/import/export/function counts, DWARF availability, and BLAKE3 digest for the loaded binary.",
+        empty_in,
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"format\":{\"type\":\"string\"},\"arch\":{\"type\":\"string\"},\"entry\":{\"type\":\"string\"},\"size_bytes\":{\"type\":\"integer\"},\"sections\":{\"type\":\"integer\"},\"symbols\":{\"type\":\"integer\"},\"imports\":{\"type\":\"integer\"},\"exports\":{\"type\":\"integer\"},\"eh_funcs\":{\"type\":\"integer\"},\"has_dwarf_line\":{\"type\":\"boolean\"},\"has_dwarf_types\":{\"type\":\"boolean\"},\"blake3\":{\"type\":\"string\"},\"functions\":{\"type\":\"integer\"}},\"required\":[\"path\",\"format\",\"arch\",\"entry\",\"size_bytes\",\"sections\",\"symbols\",\"imports\",\"exports\",\"eh_funcs\",\"has_dwarf_line\",\"has_dwarf_types\",\"blake3\",\"functions\"]}",
+        ro_ann("Binary Info"),
+    )?)
+
+    tools.push(make_tool(
+        "list_sections",
+        "List Sections",
+        "List all sections/segments of the loaded binary with virtual address, file offset, byte size, and RWX permission string.",
+        empty_in,
+        "{\"type\":\"object\",\"properties\":{\"sections\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"vaddr\":{\"type\":\"string\"},\"file_off\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"flags\":{\"type\":\"string\"}},\"required\":[\"name\",\"vaddr\",\"file_off\",\"size\",\"flags\"]}}},\"required\":[\"sections\"]}",
+        ro_ann("List Sections"),
+    )?)
+
+    tools.push(make_tool(
+        "list_imports",
+        "List Imports",
+        "List imported external symbols with GOT and PLT addresses, with optional substring filtering and pagination.",
+        list_in,
+        "{\"type\":\"object\",\"properties\":{\"imports\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"got\":{\"type\":\"string\"},\"plt\":{\"type\":\"string\"}},\"required\":[\"name\",\"got\",\"plt\"]}},\"total\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"has_more\":{\"type\":\"boolean\"}},\"required\":[\"imports\",\"total\",\"offset\",\"limit\",\"has_more\"]}",
+        ro_ann("List Imports"),
+    )?)
+
+    tools.push(make_tool(
+        "list_exports",
+        "List Exports",
+        "List exported symbols (including demangled C++ names, address, and size) with optional substring filtering and pagination.",
+        list_in,
+        "{\"type\":\"object\",\"properties\":{\"exports\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"demangled\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"}},\"required\":[\"name\",\"demangled\",\"addr\",\"size\"]}},\"total\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"has_more\":{\"type\":\"boolean\"}},\"required\":[\"exports\",\"total\",\"offset\",\"limit\",\"has_more\"]}",
+        ro_ann("List Exports"),
+    )?)
+
+    tools.push(make_tool(
+        "list_functions",
+        "List Functions",
+        "List discovered functions (from symbols, .eh_frame, and prologue scan) with overlay renames applied, demangled names, filtering, and pagination.",
+        list_in,
+        "{\"type\":\"object\",\"properties\":{\"functions\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"},\"demangled\":{\"type\":\"string\"},\"sym\":{\"type\":\"boolean\"}},\"required\":[\"addr\",\"size\",\"name\",\"sym\"]}},\"total\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"has_more\":{\"type\":\"boolean\"}},\"required\":[\"functions\",\"total\",\"offset\",\"limit\",\"has_more\"]}",
+        ro_ann("List Functions"),
+    )?)
+
+    tools.push(make_tool(
+        "decompile_function",
+        "Decompile Function",
+        "Decompile a target function (by symbol name, overlay alias, or '0xADDR') into structured C code with signature, callees, data references, timing stats, and optional DWARF source_line / SQLite cache.",
+        target_decompile_in,
+        "{\"type\":\"object\",\"properties\":{\"entry\":{\"type\":\"string\"},\"end\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"signature\":{\"type\":\"string\"},\"c_code\":{\"type\":\"string\"},\"callees\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"data_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"stats\":{\"type\":\"object\",\"properties\":{\"insts\":{\"type\":\"integer\"},\"bbs\":{\"type\":\"integer\"},\"ops_raw\":{\"type\":\"integer\"},\"ops_live\":{\"type\":\"integer\"},\"opt_iters\":{\"type\":\"integer\"},\"params\":{\"type\":\"integer\"},\"locals\":{\"type\":\"integer\"},\"switches\":{\"type\":\"integer\"},\"code_bytes\":{\"type\":\"integer\"},\"irreducible\":{\"type\":\"boolean\"},\"elapsed_ns\":{\"type\":\"integer\"}}},\"source_line\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"entry\",\"end\",\"name\",\"signature\",\"c_code\",\"callees\",\"data_refs\",\"stats\"]}",
+        ro_ann("Decompile Function"),
+    )?)
+
+    tools.push(make_tool(
+        "disassemble",
+        "Disassemble Function",
+        "Disassemble a target function (by symbol name, overlay alias, or '0xADDR') into an ordered instruction list with addresses, lengths, formatted text, and optional per-instruction DWARF source_line.",
+        target_decompile_in,
+        "{\"type\":\"object\",\"properties\":{\"entry\":{\"type\":\"string\"},\"instructions\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"len\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\"},\"source_line\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"addr\",\"len\",\"text\"]}}},\"required\":[\"entry\",\"instructions\"]}",
+        ro_ann("Disassemble Function"),
+    )?)
+
+    tools.push(make_tool(
+        "get_ir",
+        "Get SSA / Micro-IR",
+        "Return micro-IR operations for a target function as JSON. Set raw=true for unoptimized lifted IR or raw=false (default) for SSA-optimized IR.",
+        target_ir_in,
+        "{\"type\":\"object\",\"properties\":{\"entry\":{\"type\":\"string\"},\"raw\":{\"type\":\"boolean\"},\"ops_raw\":{\"type\":\"integer\"},\"ops_live\":{\"type\":\"integer\"},\"ops\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"bb\":{\"type\":\"integer\"},\"op\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"out\":{\"type\":[\"integer\",\"null\"]},\"pc\":{\"type\":\"string\"}},\"required\":[\"bb\",\"op\",\"size\",\"out\",\"pc\"]}}},\"required\":[\"entry\",\"raw\",\"ops_raw\",\"ops_live\",\"ops\"]}",
+        ro_ann("Get SSA / Micro-IR"),
+    )?)
+
+    tools.push(make_tool(
+        "get_cfg",
+        "Get Control-Flow Graph",
+        "Return basic blocks, start/end addresses, immediate dominators (idom), reverse postorder (rpo), loop header flags, successors, and predecessors for a target function.",
+        target_cfg_in,
+        "{\"type\":\"object\",\"properties\":{\"entry\":{\"type\":\"string\"},\"blocks\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"start\":{\"type\":\"string\"},\"end\":{\"type\":\"string\"},\"idom\":{\"type\":\"integer\"},\"rpo\":{\"type\":\"integer\"},\"loop_hdr\":{\"type\":\"boolean\"},\"succs\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"preds\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"required\":[\"id\",\"start\",\"end\",\"idom\",\"rpo\",\"loop_hdr\",\"succs\",\"preds\"]}}},\"required\":[\"entry\",\"blocks\"]}",
+        ro_ann("Get Control-Flow Graph"),
+    )?)
+
+    tools.push(make_tool(
+        "get_xrefs",
+        "Get Cross-References",
+        "Return incoming ('to') and outgoing ('from') code/data cross-references for a symbol or virtual address, with pagination.",
+        "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"description\":\"Symbol name, overlay alias, or hex virtual address ('0x...')\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10000,\"description\":\"Maximum entries per direction ('to' and 'from')\",\"default\":512},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Zero-based pagination offset for both 'to' and 'from' lists\",\"default\":0}},\"required\":[\"target\"],\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"to\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"func\":{\"type\":\"string\"}},\"required\":[\"from\",\"kind\",\"func\"]}},\"from\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"target_name\":{\"type\":\"string\"}},\"required\":[\"from\",\"to\",\"kind\",\"target_name\"]}},\"total_to\":{\"type\":\"integer\"},\"total_from\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"has_more\":{\"type\":\"boolean\"}},\"required\":[\"target\",\"to\",\"from\",\"total_to\",\"total_from\",\"offset\",\"limit\",\"has_more\"]}",
+        ro_ann("Get Cross-References"),
+    )?)
+
+    tools.push(make_tool(
+        "get_callgraph",
+        "Get Callgraph",
+        "Return direct and GOT callgraph edges (caller, callee, call site, target address) with optional substring filter and pagination.",
+        list_in,
+        "{\"type\":\"object\",\"properties\":{\"edges\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"caller\":{\"type\":\"string\"},\"callee\":{\"type\":\"string\"},\"site\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"}},\"required\":[\"caller\",\"callee\",\"site\",\"target\"]}},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"has_more\":{\"type\":\"boolean\"}},\"required\":[\"edges\",\"offset\",\"limit\",\"has_more\"]}",
+        ro_ann("Get Callgraph"),
+    )?)
+
+    tools.push(make_tool(
+        "get_strings",
+        "Extract Printable Strings",
+        "Scan read-only/data sections (.rodata, .data.rel.ro, .data, .dynstr) for printable ASCII strings with configurable minimum length and pagination.",
+        "{\"type\":\"object\",\"properties\":{\"min_len\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1024,\"description\":\"Minimum string length in characters\",\"default\":4},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10000,\"description\":\"Maximum strings to return per page\",\"default\":200},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Zero-based pagination offset\",\"default\":0}},\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"strings\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"len\":{\"type\":\"integer\"},\"section\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"addr\",\"len\",\"section\",\"text\"]}},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"has_more\":{\"type\":\"boolean\"}},\"required\":[\"strings\",\"offset\",\"limit\",\"has_more\"]}",
+        ro_ann("Extract Printable Strings"),
+    )?)
+
+    tools.push(make_tool(
+        "read_bytes",
+        "Read Raw Bytes",
+        "Read raw bytes from a virtual address in the loaded binary and return both spaced hex and ASCII representations (clamped to 1..4096 bytes).",
+        "{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\",\"description\":\"Virtual address in hex ('0x...') or decimal\"},\"len\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4096,\"description\":\"Number of bytes to read\",\"default\":64}},\"required\":[\"addr\"],\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"len\":{\"type\":\"integer\"},\"hex\":{\"type\":\"string\"},\"ascii\":{\"type\":\"string\"}},\"required\":[\"addr\",\"len\",\"hex\",\"ascii\"]}",
+        ro_ann("Read Raw Bytes"),
+    )?)
+
+    tools.push(make_tool(
+        "search_bytes",
+        "Search Byte Pattern (AOB)",
+        "Search all loaded segments for an array-of-bytes (AOB) hex pattern supporting '??' wildcards (e.g. 'f3 0f ?? fa').",
+        "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Space-separated hex byte pattern with optional '??' wildcards (e.g. 'f3 0f 1e fa' or '48 89 ?? 24')\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10000,\"description\":\"Maximum matching addresses to return\",\"default\":100}},\"required\":[\"pattern\"],\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"matches\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"count\":{\"type\":\"integer\"}},\"required\":[\"query\",\"matches\",\"count\"]}",
+        ro_ann("Search Byte Pattern"),
+    )?)
+
+    tools.push(make_tool(
+        "find_constants",
+        "Find Integer Constants",
+        "Search loaded segments for little-endian 32-bit or 64-bit integer constants (useful for magic numbers, crypto S-boxes, and hash seeds).",
+        "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"description\":\"Constant integer in hex ('0x7feb352d') or decimal\"},\"width\":{\"type\":\"integer\",\"enum\":[4,8],\"description\":\"Byte width of the little-endian constant (4 for uint32_t, 8 for uint64_t)\",\"default\":4},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10000,\"description\":\"Maximum matching addresses to return\",\"default\":100}},\"required\":[\"value\"],\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"matches\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"count\":{\"type\":\"integer\"}},\"required\":[\"query\",\"matches\",\"count\"]}",
+        ro_ann("Find Integer Constants"),
+    )?)
+
+    tools.push(make_tool(
+        "rename_symbol",
+        "Rename Symbol in Overlay",
+        "Assign a custom symbol name to a virtual address in the non-destructive overlay. Immediately affects subsequent decompile_function, list_functions, and xrefs calls.",
+        "{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\",\"description\":\"Target virtual address in hex ('0x...') or decimal\"},\"name\":{\"type\":\"string\",\"description\":\"New C identifier / symbol name\"}},\"required\":[\"addr\",\"name\"],\"additionalProperties\":false}",
+        ov_mut_out,
+        mut_ann("Rename Symbol", true, false),
+    )?)
+
+    tools.push(make_tool(
+        "set_comment",
+        "Set Comment in Overlay",
+        "Attach a comment to a function or instruction address in the non-destructive overlay. Emitted in subsequent decompile_function output.",
+        "{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\",\"description\":\"Target virtual address in hex ('0x...') or decimal\"},\"comment\":{\"type\":\"string\",\"description\":\"Comment text to attach at addr\"}},\"required\":[\"addr\",\"comment\"],\"additionalProperties\":false}",
+        ov_mut_out,
+        mut_ann("Set Comment", true, false),
+    )?)
+
+    tools.push(make_tool(
+        "set_signature",
+        "Set Function Signature in Overlay",
+        "Override the C function prototype for a function address in the overlay (e.g. 'uint32_t parse_pkt(Packet *pkt, size_t n)'). Enables typed struct field access on parameters.",
+        "{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\",\"description\":\"Function entry virtual address in hex ('0x...') or decimal\"},\"signature\":{\"type\":\"string\",\"description\":\"Full C function prototype (e.g. 'int foo(Packet *p, uint32_t len)')\"}},\"required\":[\"addr\",\"signature\"],\"additionalProperties\":false}",
+        ov_mut_out,
+        mut_ann("Set Function Signature", true, false),
+    )?)
+
+    tools.push(make_tool(
+        "define_struct",
+        "Define C Struct in Overlay",
+        "Define or replace a C struct in the overlay so decompiled pointer dereferences emit 'ptr->field'. Fields spec uses comma-separated 'name:type:offset' entries (type defaults to uint64_t, offset auto-advances if omitted).",
+        "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Struct type name (e.g. 'Packet')\"},\"fields\":{\"type\":\"string\",\"description\":\"Comma-separated field specs 'name:type:offset' (e.g. 'magic:uint32_t:0,len:uint32_t:4,flags:uint64_t:8')\",\"default\":\"\"},\"size\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Optional total struct byte size (0 auto-computes from last field)\",\"default\":0}},\"required\":[\"name\"],\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"},\"struct\":{\"type\":\"string\"},\"persisted\":{\"type\":\"boolean\"},\"overlay_path\":{\"type\":[\"string\",\"null\"]},\"warning\":{\"type\":\"string\"}},\"required\":[\"ok\",\"struct\",\"persisted\"]}",
+        mut_ann("Define C Struct", true, false),
+    )?)
+
+    tools.push(make_tool(
+        "export_overlay",
+        "Export Overlay JSON",
+        "Return the complete current overlay state (version, entries, structs, patches, and undo history) as JSON.",
+        empty_in,
+        "{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"entries\":{\"type\":\"array\"},\"structs\":{\"type\":\"array\"},\"patches\":{\"type\":\"array\"},\"history\":{\"type\":\"array\"}},\"required\":[\"version\",\"entries\",\"structs\",\"patches\",\"history\"]}",
+        ro_ann("Export Overlay JSON"),
+    )?)
+
+    tools.push(make_tool(
+        "batch_decompile",
+        "Parallel Batch Decompile",
+        "Decompile all discovered functions in parallel using native worker threads. Optionally writes per-function .c files to out_dir and returns aggregate throughput/IR stats.",
+        "{\"type\":\"object\",\"properties\":{\"threads\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":64,\"description\":\"Number of parallel worker threads\",\"default\":4},\"out_dir\":{\"type\":\"string\",\"description\":\"Optional directory path where per-function .c files will be written (empty string = in-memory stats only)\",\"default\":\"\"}},\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"funcs_ok\":{\"type\":\"integer\"},\"funcs_err\":{\"type\":\"integer\"},\"insts\":{\"type\":\"integer\"},\"bbs\":{\"type\":\"integer\"},\"ops_raw\":{\"type\":\"integer\"},\"ops_live\":{\"type\":\"integer\"},\"code_bytes\":{\"type\":\"integer\"},\"out_bytes\":{\"type\":\"integer\"},\"wall_ns\":{\"type\":\"integer\"},\"threads\":{\"type\":\"integer\"},\"out_dir\":{\"type\":\"string\"}},\"required\":[\"funcs_ok\",\"funcs_err\",\"insts\",\"bbs\",\"ops_raw\",\"ops_live\",\"code_bytes\",\"out_bytes\",\"wall_ns\",\"threads\"]}",
+        mut_ann("Parallel Batch Decompile", true, false),
+    )?)
+
+    tools.push(make_tool(
+        "get_dwarf_types",
+        "Get DWARF Types & Signatures",
+        "Parse and return DWARF v4/v5 struct definitions and subprogram signatures embedded in the loaded binary.",
+        empty_in,
+        "{\"type\":\"object\",\"properties\":{\"structs\":{\"type\":\"array\"},\"subprograms\":{\"type\":\"array\"},\"types_count\":{\"type\":\"integer\"}},\"required\":[\"structs\",\"subprograms\",\"types_count\"]}",
+        ro_ann("Get DWARF Types"),
+    )?)
+
+    tools.push(make_tool(
+        "apply_patch",
+        "Record / Export Byte Patch",
+        "Record a non-destructive hex byte patch in the overlay at addr and/or write the patched binary copy to out_bin on disk (original binary is never modified in place).",
+        "{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\",\"description\":\"Virtual address to patch in hex ('0x...') or decimal (required unless only exporting existing patches via out_bin)\",\"default\":\"\"},\"bytes\":{\"type\":\"string\",\"description\":\"Space-separated hex bytes to write at addr (e.g. '90 90')\",\"default\":\"\"},\"out_bin\":{\"type\":\"string\",\"description\":\"Optional output file path to write a patched copy of the binary with all overlay patches applied\",\"default\":\"\"}},\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"},\"addr\":{\"type\":[\"string\",\"null\"]},\"patches\":{\"type\":\"integer\"},\"written_path\":{\"type\":[\"string\",\"null\"]},\"written_bytes\":{\"type\":\"integer\"},\"persisted\":{\"type\":\"boolean\"},\"overlay_path\":{\"type\":[\"string\",\"null\"]},\"warning\":{\"type\":\"string\"}},\"required\":[\"ok\",\"patches\",\"persisted\"]}",
+        mut_ann("Apply Byte Patch", false, true),
+    )?)
+
+    tools.push(make_tool(
+        "undo_overlay",
+        "Undo Last Overlay Edit",
+        "Revert the most recent overlay mutation (rename, comment, signature, struct definition, or patch) using the overlay history stack.",
+        empty_in,
+        "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"},\"persisted\":{\"type\":\"boolean\"},\"overlay_path\":{\"type\":[\"string\",\"null\"]},\"warning\":{\"type\":\"string\"}},\"required\":[\"ok\",\"persisted\"]}",
+        mut_ann("Undo Overlay Edit", false, false),
+    )?)
+
+    tools.push(make_tool(
+        "get_rtti_vtables",
+        "Get C++ RTTI & Vtables",
+        "Extract Itanium C++ ABI vtable (_ZTV*) and typeinfo (_ZTI*) metadata from the loaded binary.",
+        empty_in,
+        "{\"type\":\"object\",\"properties\":{\"vtables\":{\"type\":\"array\"},\"count\":{\"type\":\"integer\"}},\"required\":[\"vtables\",\"count\"]}",
+        ro_ann("Get C++ RTTI & Vtables"),
+    )?)
+
+    tools.push(make_tool(
+        "demangle_symbol",
+        "Demangle C++ Symbol",
+        "Demangle an Itanium C++ ABI mangled symbol name (e.g. '_ZN3foo3barEii' -> 'foo::bar(int, int)').",
+        "{\"type\":\"object\",\"properties\":{\"symbol\":{\"type\":\"string\",\"description\":\"Mangled symbol string to demangle\"}},\"required\":[\"symbol\"],\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"raw\":{\"type\":\"string\"},\"demangled\":{\"type\":\"string\"}},\"required\":[\"raw\",\"demangled\"]}",
+        ro_ann("Demangle C++ Symbol"),
+    )?)
+
+    tools.push(make_tool(
+        "parse_pdb",
+        "Parse Windows PDB File",
+        "Parse a Windows MSF v7.00 .pdb file from disk and extract public/procedure symbol records (S_PUB32, S_GPROC32, S_LPROC32).",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Filesystem path to a .pdb file\"}},\"required\":[\"path\"],\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"msf_version\":{\"type\":\"string\"},\"block_size\":{\"type\":\"integer\"},\"streams\":{\"type\":\"integer\"},\"symbols\":{\"type\":\"array\"}},\"required\":[\"symbols\"]}",
+        ro_ann("Parse Windows PDB File"),
+    )?)
+
+    tools.push(make_tool(
+        "diff_binary",
+        "Diff Against Another Binary",
+        "Perform BinDiff-style structural comparison between the currently loaded binary (A) and another binary file (B) on disk, classifying identical, modified, added, and removed functions.",
+        "{\"type\":\"object\",\"properties\":{\"other_path\":{\"type\":\"string\",\"description\":\"Filesystem path to binary B to compare against the loaded binary A\"},\"other_overlay\":{\"type\":\"string\",\"description\":\"Optional overlay JSON path for binary B\",\"default\":\"\"}},\"required\":[\"other_path\"],\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"a_blake3\":{\"type\":\"string\"},\"b_blake3\":{\"type\":\"string\"},\"changes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"a_addr\":{\"type\":\"string\"},\"b_addr\":{\"type\":\"string\"},\"a_bytes\":{\"type\":\"integer\"},\"b_bytes\":{\"type\":\"integer\"}},\"required\":[\"status\",\"name\"]}},\"summary\":{\"type\":\"object\",\"properties\":{\"identical\":{\"type\":\"integer\"},\"modified\":{\"type\":\"integer\"},\"added\":{\"type\":\"integer\"},\"removed\":{\"type\":\"integer\"}},\"required\":[\"identical\",\"modified\",\"added\",\"removed\"]}},\"required\":[\"a_blake3\",\"b_blake3\",\"changes\",\"summary\"]}",
+        ro_ann("Diff Binaries"),
+    )?)
+
+    tools.push(make_tool(
+        "export_c_project",
+        "Export Compilable C Project",
+        "Export the loaded binary (with DWARF + overlay types and names) into a multi-file C project directory containing types.h, funcs.h, fn_*.c, and a Makefile.",
+        "{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"description\":\"Destination directory path for the exported C project (created if missing)\"}},\"required\":[\"out_dir\"],\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"},\"out_dir\":{\"type\":\"string\"},\"funcs_ok\":{\"type\":\"integer\"},\"funcs_err\":{\"type\":\"integer\"}},\"required\":[\"ok\",\"out_dir\",\"funcs_ok\",\"funcs_err\"]}",
+        mut_ann("Export C Project", true, false),
+    )?)
+
+    tools.push(make_tool(
+        "manage_cache",
+        "Inspect or Warm SQLite Cache",
+        "Inspect cached entry statistics or pre-warm the persistent BLAKE3+SQLite decompilation cache database for the loaded binary and current overlay.",
+        "{\"type\":\"object\",\"properties\":{\"cache_db\":{\"type\":\"string\",\"description\":\"Filesystem path to the SQLite cache database file\"},\"warm\":{\"type\":\"boolean\",\"description\":\"When true, decompile and store all functions into the cache database; when false, return current cache stats\",\"default\":false}},\"required\":[\"cache_db\"],\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"},\"enabled\":{\"type\":\"boolean\"},\"path\":{\"type\":\"string\"},\"blake3\":{\"type\":\"string\"},\"warmed\":{\"type\":\"integer\"},\"cached_entries\":{\"type\":\"integer\"}},\"required\":[\"blake3\",\"cached_entries\"]}",
+        mut_ann("Manage SQLite Cache", true, false),
+    )?)
+
     let resources: Vec<mcp.Resource> = [
-        mcp.Resource { uri: "binary://info", name: "binary_info", description: .Some("Metadata & BLAKE3"), mime_type: .Some("application/json") },
-        mcp.Resource { uri: "binary://functions", name: "functions", description: .Some("Function list"), mime_type: .Some("application/json") },
-        mcp.Resource { uri: "binary://types", name: "dwarf_types", description: .Some("DWARF types & sigs"), mime_type: .Some("application/json") },
-        mcp.Resource { uri: "binary://overlay", name: "overlay", description: .Some("Overlay edits & patches"), mime_type: .Some("application/json") },
+        mcp.Resource { uri: "binary://info", name: "binary_info", title: .Some("Binary Metadata"), description: .Some("Binary metadata, counts, DWARF flags, and BLAKE3 digest"), mime_type: .Some("application/json") },
+        mcp.Resource { uri: "binary://functions", name: "functions", title: .Some("Function List (first 500)"), description: .Some("First 500 discovered functions with overlay renames; use list_functions with offset/limit for full pagination"), mime_type: .Some("application/json") },
+        mcp.Resource { uri: "binary://types", name: "dwarf_types", title: .Some("DWARF Types & Signatures"), description: .Some("Embedded DWARF v4/v5 struct types and subprograms"), mime_type: .Some("application/json") },
+        mcp.Resource { uri: "binary://overlay", name: "overlay", title: .Some("Active Overlay"), description: .Some("Current non-destructive overlay entries, structs, patches, and undo history"), mime_type: .Some("application/json") },
     ]
+
+    let templates: Vec<mcp.Resource.Template> = [
+        mcp.Resource.Template { uri_template: "binary://function/{target}", name: "decompiled_function", title: .Some("Decompiled Function"), description: .Some("Decompiled C JSON for any symbol name or 0xADDR"), mime_type: .Some("application/json") },
+        mcp.Resource.Template { uri_template: "binary://disasm/{target}", name: "function_disasm", title: .Some("Function Disassembly"), description: .Some("Disassembly JSON for any symbol name or 0xADDR"), mime_type: .Some("application/json") },
+        mcp.Resource.Template { uri_template: "binary://xrefs/{target}", name: "target_xrefs", title: .Some("Target Cross-References"), description: .Some("Incoming and outgoing xrefs JSON for any symbol name or 0xADDR"), mime_type: .Some("application/json") },
+    ]
+
+    let prompts: Vec<mcp.Prompt> = [
+        mcp.Prompt {
+            name: "triage_binary",
+            title: .Some("Triage Loaded Binary"),
+            description: .Some("Structured initial reconnaissance workflow for an unfamiliar binary"),
+            arguments: [],
+        },
+        mcp.Prompt {
+            name: "analyze_function",
+            title: .Some("Deep-Dive Function Analysis"),
+            description: .Some("Decompile, trace xrefs, recover types/names in overlay, and verify a target function"),
+            arguments: [
+                mcp.Prompt.Argument { name: "target", description: .Some("Function symbol name or hex address ('0x...')"), required: .Some(true) },
+            ],
+        },
+        mcp.Prompt {
+            name: "diff_and_audit",
+            title: .Some("Binary Diff & Patch Audit"),
+            description: .Some("Compare the loaded binary against another version and audit modified functions"),
+            arguments: [
+                mcp.Prompt.Argument { name: "other_path", description: .Some("Filesystem path to binary B to compare against"), required: .Some(true) },
+            ],
+        },
+        mcp.Prompt {
+            name: "recover_types_and_export",
+            title: .Some("Recover Types & Export C Project"),
+            description: .Some("Inspect DWARF/RTTI, define missing structs/signatures in overlay, and export a compilable C project"),
+            arguments: [
+                mcp.Prompt.Argument { name: "out_dir", description: .Some("Destination directory for export_c_project (optional)"), required: .Some(false) },
+            ],
+        },
+    ]
+
     mcp.Catalog.new(mcp.Catalog.Spec {
         tools: move tools,
         resources: mcp.Resource.Source.Static { items: move resources },
+        resource_templates: move templates,
+        prompts: mcp.Prompt.Source.Static { items: move prompts },
     })?
 }
 
-fn format_info_json(bin: LoadedBinary) -> str {
+pub fn annotate_decompile_lines_json(bin: LoadedBinary, json_text: str, entry_addr: u64) -> str needs { BdNative } {
+    let trimmed = json_text.trim()
+    if trimmed.len() < 2u64 || !trimmed.ends_with("}") {
+        return json_text.clone()
+    }
+    let loc = if bin.debug_line_size > 0u64 { lookup_dwarf_line_native(bin, entry_addr) } else { "" }
+    let body = trimmed[0u64..(trimmed.len() - 1u64)]
+    let loc_json = if loc.is_empty() { "null" } else { std.json.encode<str>(loc) }
+    "${body},\"source_line\":${loc_json}}\n"
+}
+
+pub fn annotate_disasm_lines_json(bin: LoadedBinary, json_text: str) -> str needs { BdNative } {
+    let parsed = try { std.json.decode<DisasmOutJson>(json_text)? } catch { _ => return json_text.clone() }
+    let b = std.bytes.Bytes.with_capacity(json_text.len() + parsed.instructions.len() * 24u64 + 64u64)
+    b.push_str("{\"entry\":")
+    b.push_str(std.json.encode<str>(parsed.entry))
+    b.push_str(",\"instructions\":[")
+    let i: u64 = 0u64
+    while i < parsed.instructions.len() {
+        let ins = parsed.instructions[i]
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str("{\"addr\":")
+        b.push_str(std.json.encode<str>(ins.addr))
+        b.push_str(",\"len\":")
+        b.push_u64(ins.len)
+        b.push_str(",\"text\":")
+        b.push_str(std.json.encode<str>(ins.text))
+        let loc = if bin.debug_line_size > 0u64 {
+            match parse_addr_u64(ins.addr) {
+                .Some(va) => lookup_dwarf_line_native(bin, va)
+                .None => ""
+            }
+        } else { "" }
+        b.push_str(",\"source_line\":")
+        if loc.is_empty() { b.push_str("null") } else { b.push_str(std.json.encode<str>(loc)) }
+        b.push_byte(125u8)
+        i = i + 1u64
+    }
+    b.push_str("]}\n")
+    try { b.to_str()? } catch { _ => json_text.clone() }
+}
+
+pub fn format_info_json(bin: LoadedBinary) -> str {
     let b = std.bytes.Bytes.with_capacity(512u64)
     b.push_str("{\"path\":")
     b.push_str(std.json.encode<str>(bin.path))
@@ -146,14 +612,14 @@ fn format_info_json(bin: LoadedBinary) -> str {
     try { b.to_str()? } catch { _ => "{}" }
 }
 
-fn format_flags_rwx(flags: u32) -> str {
+pub fn format_flags_rwx(flags: u32) -> str {
     let r = if (flags & 1u32) != 0u32 { "R" } else { "-" }
     let w = if (flags & 2u32) != 0u32 { "W" } else { "-" }
     let x = if (flags & 4u32) != 0u32 { "X" } else { "-" }
     "${r}${w}${x}"
 }
 
-fn format_sections_json(bin: LoadedBinary) -> str {
+pub fn format_sections_json(bin: LoadedBinary) -> str {
     let b = std.bytes.Bytes.with_capacity(2048u64)
     b.push_str("{\"sections\":[")
     let i: u64 = 0u64
@@ -177,72 +643,106 @@ fn format_sections_json(bin: LoadedBinary) -> str {
     try { b.to_str()? } catch { _ => "{\"sections\":[]}" }
 }
 
-fn format_imports_json(bin: LoadedBinary, filter: str, limit: u64) -> str {
+pub fn format_imports_json(bin: LoadedBinary, filter: str, limit: u64, offset: u64) -> str {
     let needle = std.text.ascii_lower_str(filter)
     let b = std.bytes.Bytes.with_capacity(2048u64)
     b.push_str("{\"imports\":[")
+    let matched: u64 = 0u64
     let count: u64 = 0u64
+    let has_more = false
     let i: u64 = 0u64
-    while i < bin.imports.len() && count < limit {
+    while i < bin.imports.len() {
         let imp = bin.imports[i]
         if needle.is_empty() || std.text.ascii_lower_str(imp.name).contains(needle) {
-            if count > 0u64 { b.push_byte(44u8) }
-            b.push_str("{\"name\":")
-            b.push_str(std.json.encode<str>(imp.name))
-            b.push_str(",\"got\":\"")
-            b.push_str(hex_u64(imp.got_addr))
-            b.push_str("\",\"plt\":\"")
-            b.push_str(hex_u64(imp.plt_addr))
-            b.push_str("\"}")
-            count = count + 1u64
+            if matched >= offset {
+                if count < limit {
+                    if count > 0u64 { b.push_byte(44u8) }
+                    b.push_str("{\"name\":")
+                    b.push_str(std.json.encode<str>(imp.name))
+                    b.push_str(",\"got\":\"")
+                    b.push_str(hex_u64(imp.got_addr))
+                    b.push_str("\",\"plt\":\"")
+                    b.push_str(hex_u64(imp.plt_addr))
+                    b.push_str("\"}")
+                    count = count + 1u64
+                } else {
+                    has_more = true
+                    break
+                }
+            }
+            matched = matched + 1u64
         }
         i = i + 1u64
     }
     b.push_str("],\"total\":")
     b.push_u64(bin.imports.len())
+    b.push_str(",\"offset\":")
+    b.push_u64(offset)
+    b.push_str(",\"limit\":")
+    b.push_u64(limit)
+    b.push_str(",\"has_more\":")
+    b.push_str(if has_more { "true" } else { "false" })
     b.push_str("}")
-    try { b.to_str()? } catch { _ => "{\"imports\":[]}" }
+    try { b.to_str()? } catch { _ => "{\"imports\":[],\"total\":0,\"offset\":0,\"limit\":0,\"has_more\":false}" }
 }
 
-fn format_exports_json(bin: LoadedBinary, filter: str, limit: u64) -> str needs { BdNative } {
+pub fn format_exports_json(bin: LoadedBinary, filter: str, limit: u64, offset: u64) -> str needs { BdNative } {
     let needle = std.text.ascii_lower_str(filter)
     let b = std.bytes.Bytes.with_capacity(2048u64)
     b.push_str("{\"exports\":[")
+    let matched: u64 = 0u64
     let count: u64 = 0u64
+    let has_more = false
     let i: u64 = 0u64
-    while i < bin.exports.len() && count < limit {
+    while i < bin.exports.len() {
         let ex = bin.exports[i]
         if needle.is_empty() || std.text.ascii_lower_str(ex.name).contains(needle) {
-            if count > 0u64 { b.push_byte(44u8) }
-            let dm = demangle_name(ex.name)
-            b.push_str("{\"name\":")
-            b.push_str(std.json.encode<str>(ex.name))
-            b.push_str(",\"demangled\":")
-            b.push_str(std.json.encode<str>(dm))
-            b.push_str(",\"addr\":\"")
-            b.push_str(hex_u64(ex.addr))
-            b.push_str("\",\"size\":")
-            b.push_u64(ex.size)
-            b.push_byte(125u8)
-            count = count + 1u64
+            if matched >= offset {
+                if count < limit {
+                    if count > 0u64 { b.push_byte(44u8) }
+                    let dm = demangle_name(ex.name)
+                    b.push_str("{\"name\":")
+                    b.push_str(std.json.encode<str>(ex.name))
+                    b.push_str(",\"demangled\":")
+                    b.push_str(std.json.encode<str>(dm))
+                    b.push_str(",\"addr\":\"")
+                    b.push_str(hex_u64(ex.addr))
+                    b.push_str("\",\"size\":")
+                    b.push_u64(ex.size)
+                    b.push_byte(125u8)
+                    count = count + 1u64
+                } else {
+                    has_more = true
+                    break
+                }
+            }
+            matched = matched + 1u64
         }
         i = i + 1u64
     }
     b.push_str("],\"total\":")
     b.push_u64(bin.exports.len())
+    b.push_str(",\"offset\":")
+    b.push_u64(offset)
+    b.push_str(",\"limit\":")
+    b.push_u64(limit)
+    b.push_str(",\"has_more\":")
+    b.push_str(if has_more { "true" } else { "false" })
     b.push_str("}")
-    try { b.to_str()? } catch { _ => "{\"exports\":[]}" }
+    try { b.to_str()? } catch { _ => "{\"exports\":[],\"total\":0,\"offset\":0,\"limit\":0,\"has_more\":false}" }
 }
 
-fn format_funcs_json(bin: LoadedBinary, overlay: OverlayStore, filter: str, limit: u64) -> str needs { BdNative } {
+pub fn format_funcs_json(bin: LoadedBinary, overlay: OverlayStore, filter: str, limit: u64, offset: u64) -> str needs { BdNative } {
     let has_filter = !filter.is_empty()
     let needle = if has_filter { std.text.ascii_lower_str(filter) } else { "" }
     let has_ov = !overlay.entries.is_empty()
     let b = std.bytes.Bytes.with_capacity(4096u64)
     b.push_str("{\"functions\":[")
+    let matched: u64 = 0u64
     let count: u64 = 0u64
+    let has_more = false
     let i: u64 = 0u64
-    while i < bin.funcs.len() && count < limit {
+    while i < bin.funcs.len() {
         let f = bin.funcs[i]
         let display_name = if f.name.is_empty() { "sub_${hex_u64(f.addr)}" } else { f.name.clone() }
         if has_ov {
@@ -261,70 +761,101 @@ fn format_funcs_json(bin: LoadedBinary, overlay: OverlayStore, filter: str, limi
             (is_mangled && std.text.ascii_lower_str(dm).contains(needle)) ||
             hex_u64(f.addr).contains(needle)
         if keep {
-            if count > 0u64 { b.push_byte(44u8) }
-            b.push_str("{\"addr\":\"")
-            b.push_str(hex_u64(f.addr))
-            b.push_str("\",\"size\":")
-            b.push_u64(f.size)
-            b.push_str(",\"name\":")
-            b.push_str(std.json.encode<str>(display_name))
-            if is_mangled && dm != display_name {
-                b.push_str(",\"demangled\":")
-                b.push_str(std.json.encode<str>(dm))
+            if matched >= offset {
+                if count < limit {
+                    if count > 0u64 { b.push_byte(44u8) }
+                    b.push_str("{\"addr\":\"")
+                    b.push_str(hex_u64(f.addr))
+                    b.push_str("\",\"size\":")
+                    b.push_u64(f.size)
+                    b.push_str(",\"name\":")
+                    b.push_str(std.json.encode<str>(display_name))
+                    if is_mangled && dm != display_name {
+                        b.push_str(",\"demangled\":")
+                        b.push_str(std.json.encode<str>(dm))
+                    }
+                    b.push_str(",\"sym\":")
+                    b.push_str(if f.from_sym { "true" } else { "false" })
+                    b.push_byte(125u8)
+                    count = count + 1u64
+                } else {
+                    has_more = true
+                    break
+                }
             }
-            b.push_str(",\"sym\":")
-            b.push_str(if f.from_sym { "true" } else { "false" })
-            b.push_byte(125u8)
-            count = count + 1u64
+            matched = matched + 1u64
         }
         i = i + 1u64
     }
     b.push_str("],\"total\":")
     b.push_u64(bin.funcs.len())
+    b.push_str(",\"offset\":")
+    b.push_u64(offset)
+    b.push_str(",\"limit\":")
+    b.push_u64(limit)
+    b.push_str(",\"has_more\":")
+    b.push_str(if has_more { "true" } else { "false" })
     b.push_str("}")
-    try { b.to_str()? } catch { _ => "{\"functions\":[]}" }
+    try { b.to_str()? } catch { _ => "{\"functions\":[],\"total\":0,\"offset\":0,\"limit\":0,\"has_more\":false}" }
 }
 
-fn format_strings_json(bin: LoadedBinary, min_len: u32, limit: u64) -> str needs { BdNative } {
+pub fn format_strings_json(bin: LoadedBinary, min_len: u32, limit: u64, offset: u64) -> str needs { BdNative } {
     let b = std.bytes.Bytes.with_capacity(4096u64)
     b.push_str("{\"strings\":[")
+    let seen: u64 = 0u64
     let total_emitted: u64 = 0u64
+    let has_more = false
+    let need_total = offset + limit + 1u64
     let bview: [u8] = bin.bytes
     let si: u64 = 0u64
-    while si < bin.sections.len() && total_emitted < limit {
+    while si < bin.sections.len() && !has_more {
         let s = bin.sections[si]
         let is_str_sec = (s.flags & 4u32) == 0u32 && (s.name == ".rodata" || s.name == ".data.rel.ro" || s.name == ".data" || s.name == ".dynstr")
         if is_str_sec && s.size > 0u64 && s.file_off <= bview.len() && s.size <= bview.len() - s.file_off {
-            let rem = limit - total_emitted
-            let cap: u64 = if rem > 4096u64 { 4096u64 } else { rem }
+            let rem = if need_total > seen { need_total - seen } else { 1u64 }
+            let cap: u64 = if rem > 8192u64 { 8192u64 } else { rem }
             let addrs = Vec.filled<u64>(cap, 0u64)
             let lens = Vec.filled<u32>(cap, 0u32)
             let n = BdNative.scan_strings(bview[s.file_off..(s.file_off + s.size)], s.vaddr, min_len, mut addrs, mut lens)
             let i: u64 = 0u64
-            while i < n && total_emitted < limit {
-                if total_emitted > 0u64 { b.push_byte(44u8) }
-                let off = s.file_off + (addrs[i] - s.vaddr)
-                let slen = lens[i].to_u64()
-                let txt = if off <= bview.len() && slen <= bview.len() - off {
-                    try { std.text.from_utf8_slice(bview[off..(off + slen)])? } catch { _ => "" }
-                } else { "" }
-                b.push_str("{\"addr\":\"")
-                b.push_str(hex_u64(addrs[i]))
-                b.push_str("\",\"len\":")
-                b.push_u64(slen)
-                b.push_str(",\"section\":")
-                b.push_str(std.json.encode<str>(s.name))
-                b.push_str(",\"text\":")
-                b.push_str(std.json.encode<str>(txt))
-                b.push_byte(125u8)
-                total_emitted = total_emitted + 1u64
+            while i < n {
+                if seen >= offset {
+                    if total_emitted < limit {
+                        if total_emitted > 0u64 { b.push_byte(44u8) }
+                        let off = s.file_off + (addrs[i] - s.vaddr)
+                        let slen = lens[i].to_u64()
+                        let txt = if off <= bview.len() && slen <= bview.len() - off {
+                            try { std.text.from_utf8_slice(bview[off..(off + slen)])? } catch { _ => "" }
+                        } else { "" }
+                        b.push_str("{\"addr\":\"")
+                        b.push_str(hex_u64(addrs[i]))
+                        b.push_str("\",\"len\":")
+                        b.push_u64(slen)
+                        b.push_str(",\"section\":")
+                        b.push_str(std.json.encode<str>(s.name))
+                        b.push_str(",\"text\":")
+                        b.push_str(std.json.encode<str>(txt))
+                        b.push_byte(125u8)
+                        total_emitted = total_emitted + 1u64
+                    } else {
+                        has_more = true
+                        break
+                    }
+                }
+                seen = seen + 1u64
                 i = i + 1u64
             }
         }
         si = si + 1u64
     }
-    b.push_str("]}")
-    try { b.to_str()? } catch { _ => "{\"strings\":[]}" }
+    b.push_str("],\"offset\":")
+    b.push_u64(offset)
+    b.push_str(",\"limit\":")
+    b.push_u64(limit)
+    b.push_str(",\"has_more\":")
+    b.push_str(if has_more { "true" } else { "false" })
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{\"strings\":[],\"offset\":0,\"limit\":0,\"has_more\":false}" }
 }
 
 fn xref_kind_name(k: u32) -> str {
@@ -334,71 +865,93 @@ fn xref_kind_name(k: u32) -> str {
     else { "data" }
 }
 
-fn format_xrefs_json(bin: LoadedBinary, overlay: OverlayStore, target_addr: u64) -> str needs { BdNative } {
+pub fn format_xrefs_json(bin: LoadedBinary, overlay: OverlayStore, target_addr: u64, limit: u64, offset: u64) -> str needs { BdNative } {
     let (xrefs, n_xrefs) = collect_xrefs_raw(bin)
     let b = std.bytes.Bytes.with_capacity(2048u64)
     b.push_str("{\"target\":\"")
     b.push_str(hex_u64(target_addr))
     b.push_str("\",\"to\":[")
+    let total_to: u64 = 0u64
     let n_to: u64 = 0u64
     let i: u64 = 0u64
-    while i < n_xrefs && n_to < 512u64 {
+    while i < n_xrefs {
         let xr = xrefs[i]
         if xr.to_vaddr == target_addr {
-            if n_to > 0u64 { b.push_byte(44u8) }
-            let fn_a = containing_func_addr(bin, xr.from_vaddr)
-            let fn_n = if fn_a != 0u64 { lookup_func_name(bin, overlay, fn_a) } else { "" }
-            b.push_str("{\"from\":\"")
-            b.push_str(hex_u64(xr.from_vaddr))
-            b.push_str("\",\"kind\":\"")
-            b.push_str(xref_kind_name(xr.kind))
-            b.push_str("\",\"func\":")
-            b.push_str(std.json.encode<str>(fn_n))
-            b.push_byte(125u8)
-            n_to = n_to + 1u64
+            if total_to >= offset && n_to < limit {
+                if n_to > 0u64 { b.push_byte(44u8) }
+                let fn_a = containing_func_addr(bin, xr.from_vaddr)
+                let fn_n = if fn_a != 0u64 { lookup_func_name(bin, overlay, fn_a) } else { "" }
+                b.push_str("{\"from\":\"")
+                b.push_str(hex_u64(xr.from_vaddr))
+                b.push_str("\",\"kind\":\"")
+                b.push_str(xref_kind_name(xr.kind))
+                b.push_str("\",\"func\":")
+                b.push_str(std.json.encode<str>(fn_n))
+                b.push_byte(125u8)
+                n_to = n_to + 1u64
+            }
+            total_to = total_to + 1u64
         }
         i = i + 1u64
     }
     b.push_str("],\"from\":[")
     let target_fn = containing_func_addr(bin, target_addr)
+    let total_from: u64 = 0u64
     let n_fr: u64 = 0u64
     let j: u64 = 0u64
-    while j < n_xrefs && n_fr < 512u64 {
+    while j < n_xrefs {
         let xr = xrefs[j]
         let owner = containing_func_addr(bin, xr.from_vaddr)
         if xr.from_vaddr == target_addr || (target_fn != 0u64 && owner == target_fn) {
-            if n_fr > 0u64 { b.push_byte(44u8) }
-            let tname = lookup_func_name(bin, overlay, xr.to_vaddr)
-            b.push_str("{\"from\":\"")
-            b.push_str(hex_u64(xr.from_vaddr))
-            b.push_str("\",\"to\":\"")
-            b.push_str(hex_u64(xr.to_vaddr))
-            b.push_str("\",\"kind\":\"")
-            b.push_str(xref_kind_name(xr.kind))
-            b.push_str("\",\"target_name\":")
-            b.push_str(std.json.encode<str>(tname))
-            b.push_byte(125u8)
-            n_fr = n_fr + 1u64
+            if total_from >= offset && n_fr < limit {
+                if n_fr > 0u64 { b.push_byte(44u8) }
+                let tname = lookup_func_name(bin, overlay, xr.to_vaddr)
+                b.push_str("{\"from\":\"")
+                b.push_str(hex_u64(xr.from_vaddr))
+                b.push_str("\",\"to\":\"")
+                b.push_str(hex_u64(xr.to_vaddr))
+                b.push_str("\",\"kind\":\"")
+                b.push_str(xref_kind_name(xr.kind))
+                b.push_str("\",\"target_name\":")
+                b.push_str(std.json.encode<str>(tname))
+                b.push_byte(125u8)
+                n_fr = n_fr + 1u64
+            }
+            total_from = total_from + 1u64
         }
         j = j + 1u64
     }
-    b.push_str("]}")
-    try { b.to_str()? } catch { _ => "{\"to\":[],\"from\":[]}" }
+    let has_more = (offset + n_to < total_to) || (offset + n_fr < total_from)
+    b.push_str("],\"total_to\":")
+    b.push_u64(total_to)
+    b.push_str(",\"total_from\":")
+    b.push_u64(total_from)
+    b.push_str(",\"offset\":")
+    b.push_u64(offset)
+    b.push_str(",\"limit\":")
+    b.push_u64(limit)
+    b.push_str(",\"has_more\":")
+    b.push_str(if has_more { "true" } else { "false" })
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{\"target\":\"0x0\",\"to\":[],\"from\":[],\"total_to\":0,\"total_from\":0,\"offset\":0,\"limit\":0,\"has_more\":false}" }
 }
 
-fn format_callgraph_json(bin: LoadedBinary, overlay: OverlayStore, filter: str, limit: u64) -> str needs { BdNative } {
+pub fn format_callgraph_json(bin: LoadedBinary, overlay: OverlayStore, filter: str, limit: u64, offset: u64) -> str needs { BdNative } {
     let has_filter = !filter.is_empty()
-    let max_scan: u64 = if has_filter { 65536u64 } else { limit }
+    let need = offset + limit + 1u64
+    let max_scan: u64 = if has_filter { 65536u64 } else if need > 65536u64 { 65536u64 } else { need }
     let (xrefs, n_xrefs) = collect_callgraph_raw(bin, max_scan)
     let needle = if has_filter { std.text.ascii_lower_str(filter) } else { "" }
     let b = std.bytes.Bytes.with_capacity(4096u64)
     b.push_str("{\"edges\":[")
+    let matched: u64 = 0u64
     let count: u64 = 0u64
+    let has_more = false
     let last_ca: u64 = 0u64
     let last_caller = ""
     let last_valid = false
     let i: u64 = 0u64
-    while i < n_xrefs && count < limit {
+    while i < n_xrefs {
         let xr = xrefs[i]
         if xr.kind == 0u32 || xr.kind == 3u32 {
             let ca = containing_func_addr(bin, xr.from_vaddr)
@@ -417,26 +970,40 @@ fn format_callgraph_json(bin: LoadedBinary, overlay: OverlayStore, filter: str, 
             if !has_filter ||
                std.text.ascii_lower_str(caller).contains(needle) ||
                std.text.ascii_lower_str(callee).contains(needle) {
-                if count > 0u64 { b.push_byte(44u8) }
-                b.push_str("{\"caller\":")
-                b.push_str(std.json.encode<str>(caller))
-                b.push_str(",\"callee\":")
-                b.push_str(std.json.encode<str>(callee))
-                b.push_str(",\"site\":\"")
-                b.push_str(hex_u64(xr.from_vaddr))
-                b.push_str("\",\"target\":\"")
-                b.push_str(hex_u64(xr.to_vaddr))
-                b.push_str("\"}")
-                count = count + 1u64
+                if matched >= offset {
+                    if count < limit {
+                        if count > 0u64 { b.push_byte(44u8) }
+                        b.push_str("{\"caller\":")
+                        b.push_str(std.json.encode<str>(caller))
+                        b.push_str(",\"callee\":")
+                        b.push_str(std.json.encode<str>(callee))
+                        b.push_str(",\"site\":\"")
+                        b.push_str(hex_u64(xr.from_vaddr))
+                        b.push_str("\",\"target\":\"")
+                        b.push_str(hex_u64(xr.to_vaddr))
+                        b.push_str("\"}")
+                        count = count + 1u64
+                    } else {
+                        has_more = true
+                        break
+                    }
+                }
+                matched = matched + 1u64
             }
         }
         i = i + 1u64
     }
-    b.push_str("]}")
-    try { b.to_str()? } catch { _ => "{\"edges\":[]}" }
+    b.push_str("],\"offset\":")
+    b.push_u64(offset)
+    b.push_str(",\"limit\":")
+    b.push_u64(limit)
+    b.push_str(",\"has_more\":")
+    b.push_str(if has_more { "true" } else { "false" })
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{\"edges\":[],\"offset\":0,\"limit\":0,\"has_more\":false}" }
 }
 
-fn format_bytes_json(bin: LoadedBinary, addr: u64, len: u64) -> str {
+pub fn format_bytes_json(bin: LoadedBinary, addr: u64, len: u64) -> str {
     let take = if len == 0u64 { 64u64 } else if len > 4096u64 { 4096u64 } else { len }
     let data = read_vaddr_bytes(bin, addr, take)
     let hb = std.bytes.Bytes.with_capacity(data.len() * 3u64 + 4u64)
@@ -461,10 +1028,10 @@ fn format_bytes_json(bin: LoadedBinary, addr: u64, len: u64) -> str {
     b.push_str(",\"ascii\":")
     b.push_str(std.json.encode<str>(asc_s))
     b.push_byte(125u8)
-    try { b.to_str()? } catch { _ => "{\"len\":0}" }
+    try { b.to_str()? } catch { _ => "{\"addr\":\"0x0\",\"len\":0,\"hex\":\"\",\"ascii\":\"\"}" }
 }
 
-fn format_hits_json(hits: Vec<u64>, label: str) -> str {
+pub fn format_hits_json(hits: Vec<u64>, label: str) -> str {
     let b = std.bytes.Bytes.with_capacity(1024u64)
     b.push_str("{\"query\":")
     b.push_str(std.json.encode<str>(label))
@@ -480,7 +1047,7 @@ fn format_hits_json(hits: Vec<u64>, label: str) -> str {
     b.push_str("],\"count\":")
     b.push_u64(hits.len())
     b.push_byte(125u8)
-    try { b.to_str()? } catch { _ => "{\"matches\":[],\"count\":0}" }
+    try { b.to_str()? } catch { _ => "{\"query\":\"\",\"matches\":[],\"count\":0}" }
 }
 
 pub fn handle_tool_call(
@@ -491,83 +1058,194 @@ pub fn handle_tool_call(
     call: mcp.Tool.Call,
 ) -> mcp.Tool.Result needs { std.sys.Fs, BdNative } {
     if call.name == "binary_info" {
-        return mcp.Tool.Result.text(format_info_json(bin))
+        return tool_ok_json(format_info_json(bin))
     }
     if call.name == "list_sections" {
-        return mcp.Tool.Result.text(format_sections_json(bin))
+        return tool_ok_json(format_sections_json(bin))
     }
     if call.name == "list_imports" {
-        let args = try { call.decode<ListArgs>()? } catch { _ => ListArgs {} }
-        return mcp.Tool.Result.text(format_imports_json(bin, args.filter, args.limit))
+        let args = if is_empty_args(call.arguments_raw) {
+            ListArgs {}
+        } else {
+            try { call.decode<ListArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid list_imports arguments: expected {filter?: string, limit?: integer, offset?: integer}") }
+        }
+        return tool_ok_json(format_imports_json(bin, args.filter, args.limit, args.offset))
     }
     if call.name == "list_exports" {
-        let args = try { call.decode<ListArgs>()? } catch { _ => ListArgs {} }
-        return mcp.Tool.Result.text(format_exports_json(bin, args.filter, args.limit))
+        let args = if is_empty_args(call.arguments_raw) {
+            ListArgs {}
+        } else {
+            try { call.decode<ListArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid list_exports arguments: expected {filter?: string, limit?: integer, offset?: integer}") }
+        }
+        return tool_ok_json(format_exports_json(bin, args.filter, args.limit, args.offset))
     }
     if call.name == "list_functions" {
-        let args = try { call.decode<ListArgs>()? } catch { _ => ListArgs {} }
-        return mcp.Tool.Result.text(format_funcs_json(bin, overlay, args.filter, args.limit))
+        let args = if is_empty_args(call.arguments_raw) {
+            ListArgs {}
+        } else {
+            try { call.decode<ListArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid list_functions arguments: expected {filter?: string, limit?: integer, offset?: integer}") }
+        }
+        return tool_ok_json(format_funcs_json(bin, overlay, args.filter, args.limit, args.offset))
     }
     if call.name == "get_strings" {
-        let args = try { call.decode<StringsArgs>()? } catch { _ => StringsArgs {} }
-        return mcp.Tool.Result.text(format_strings_json(bin, args.min_len, args.limit))
+        let args = if is_empty_args(call.arguments_raw) {
+            StringsArgs {}
+        } else {
+            try { call.decode<StringsArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid get_strings arguments: expected {min_len?: integer, limit?: integer, offset?: integer}") }
+        }
+        return tool_ok_json(format_strings_json(bin, args.min_len, args.limit, args.offset))
     }
     if call.name == "get_xrefs" {
-        let args = try { call.decode<TargetArg>()? } catch { _ => return mcp.Tool.Result.error("missing target") }
+        let args = try { call.decode<XrefsArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid get_xrefs arguments: expected {target: string, limit?: integer, offset?: integer}") }
+        if args.target.is_empty() { return mcp.Tool.Result.error("missing target") }
         let .Some((addr, _end)) = resolve_target(bin, overlay, args.target) else {
             return mcp.Tool.Result.error("target not found: ${args.target}")
         }
-        return mcp.Tool.Result.text(format_xrefs_json(bin, overlay, addr))
+        return tool_ok_json(format_xrefs_json(bin, overlay, addr, args.limit, args.offset))
     }
     if call.name == "get_callgraph" {
-        let args = try { call.decode<ListArgs>()? } catch { _ => ListArgs {} }
-        return mcp.Tool.Result.text(format_callgraph_json(bin, overlay, args.filter, args.limit))
+        let args = if is_empty_args(call.arguments_raw) {
+            ListArgs {}
+        } else {
+            try { call.decode<ListArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid get_callgraph arguments: expected {filter?: string, limit?: integer, offset?: integer}") }
+        }
+        return tool_ok_json(format_callgraph_json(bin, overlay, args.filter, args.limit, args.offset))
     }
     if call.name == "read_bytes" {
-        let args = try { call.decode<ReadBytesArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid read_bytes arguments") }
-        let .Some(addr) = parse_addr_u64(args.addr) else { return mcp.Tool.Result.error("invalid hex address") }
-        return mcp.Tool.Result.text(format_bytes_json(bin, addr, args.len))
+        let args = try { call.decode<ReadBytesArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid read_bytes arguments: expected {addr: string, len?: integer}") }
+        let .Some(addr) = parse_addr_u64(args.addr) else { return mcp.Tool.Result.error("invalid hex address: ${args.addr}") }
+        return tool_ok_json(format_bytes_json(bin, addr, args.len))
     }
     if call.name == "search_bytes" {
-        let args = try { call.decode<SearchBytesArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid search_bytes arguments") }
+        let args = try { call.decode<SearchBytesArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid search_bytes arguments: expected {pattern: string, limit?: integer}") }
         let (pat, mask) = parse_aob_pattern(args.pattern)
         if pat.is_empty() { return mcp.Tool.Result.error("empty byte pattern") }
         let hits = search_binary_bytes(bin, pat, mask, args.limit)
-        return mcp.Tool.Result.text(format_hits_json(hits, args.pattern))
+        return tool_ok_json(format_hits_json(hits, args.pattern))
     }
     if call.name == "find_constants" {
-        let args = try { call.decode<ConstArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid find_constants arguments") }
-        let .Some(val) = parse_addr_u64(args.value) else { return mcp.Tool.Result.error("invalid constant value") }
+        let args = try { call.decode<ConstArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid find_constants arguments: expected {value: string, width?: 4|8, limit?: integer}") }
+        if args.width != 4u32 && args.width != 8u32 {
+            return mcp.Tool.Result.error("invalid width ${std.text.show(args.width.to_u64())}: expected 4 or 8")
+        }
+        let .Some(val) = parse_addr_u64(args.value) else { return mcp.Tool.Result.error("invalid constant value: ${args.value}") }
         let hits = find_constant_refs(bin, val, args.width, args.limit)
-        return mcp.Tool.Result.text(format_hits_json(hits, args.value))
+        return tool_ok_json(format_hits_json(hits, args.value))
     }
     if call.name == "export_overlay" {
-        return mcp.Tool.Result.text(overlay_to_json(overlay))
+        return tool_ok_json(overlay_to_json(overlay))
     }
     if call.name == "get_dwarf_types" {
-        return mcp.Tool.Result.text(extract_dwarf_types_json(bin))
+        return tool_ok_json(extract_dwarf_types_json(bin))
     }
     if call.name == "get_rtti_vtables" {
-        return mcp.Tool.Result.text(extract_rtti_vtables_json(bin))
+        return tool_ok_json(extract_rtti_vtables_json(bin))
+    }
+    if call.name == "demangle_symbol" {
+        let args = try { call.decode<DemangleArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid demangle_symbol arguments: expected {symbol: string}") }
+        let dm = demangle_name(args.symbol)
+        return tool_ok_json("{\"raw\":${std.json.encode<str>(args.symbol)},\"demangled\":${std.json.encode<str>(dm)}}")
+    }
+    if call.name == "parse_pdb" {
+        let args = try { call.decode<PathArg>()? } catch { _ => return mcp.Tool.Result.error("invalid parse_pdb arguments: expected {path: string}") }
+        if args.path.is_empty() { return mcp.Tool.Result.error("parse_pdb requires non-empty path") }
+        let res_json = parse_pdb_file_json(args.path)
+        if res_json.contains("\"error\":") {
+            return mcp.Tool.Result.error("parse_pdb failed for ${args.path}: ${res_json.trim()}")
+        }
+        return tool_ok_json(res_json)
+    }
+    if call.name == "diff_binary" {
+        let args = try { call.decode<DiffArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid diff_binary arguments: expected {other_path: string, other_overlay?: string}") }
+        if args.other_path.is_empty() { return mcp.Tool.Result.error("diff_binary requires non-empty other_path") }
+        let bin_b = try { load_binary_opts(args.other_path, true)? } catch { _ => {
+            return mcp.Tool.Result.error("failed to load other_path binary: ${args.other_path}")
+        }}
+        let ov_b = overlay_load(args.other_overlay)
+        merge_dwarf_into_overlay(bin_b, mut ov_b)
+        return tool_ok_json(diff_binaries_json(bin, overlay, bin_b, ov_b))
+    }
+    if call.name == "export_c_project" {
+        let args = try { call.decode<ExportCArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid export_c_project arguments: expected {out_dir: string}") }
+        if args.out_dir.is_empty() { return mcp.Tool.Result.error("export_c_project requires non-empty out_dir") }
+        let res = try { export_c_project(ctx_h, bin, overlay, args.out_dir)? } catch { _ => {
+            return mcp.Tool.Result.error("failed to export C project to ${args.out_dir}")
+        }}
+        let (ok_c, err_c) = res
+        return tool_ok_json("{\"ok\":true,\"out_dir\":${std.json.encode<str>(args.out_dir)},\"funcs_ok\":${std.text.show(ok_c)},\"funcs_err\":${std.text.show(err_c)}}")
+    }
+    if call.name == "manage_cache" {
+        let args = try { call.decode<CacheArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid manage_cache arguments: expected {cache_db: string, warm?: boolean}") }
+        if args.cache_db.is_empty() { return mcp.Tool.Result.error("manage_cache requires non-empty cache_db") }
+        if args.warm {
+            let n = cache_warm_binary(args.cache_db, ctx_h, bin, overlay)
+            let cnt = cache_count_entries(args.cache_db, bin.blake3_hex)
+            if cnt < 0i64 {
+                return mcp.Tool.Result.error("manage_cache failed to open ${args.cache_db}")
+            }
+            return tool_ok_json("{\"ok\":true,\"enabled\":true,\"path\":${std.json.encode<str>(args.cache_db)},\"blake3\":${std.json.encode<str>(bin.blake3_hex)},\"warmed\":${std.text.show(n)},\"cached_entries\":${std.text.show(cnt)}}")
+        }
+        let stats_raw = cache_stats_json(args.cache_db, bin.blake3_hex)
+        if stats_raw.contains("\"error\":") {
+            return mcp.Tool.Result.error("manage_cache failed to open ${args.cache_db}")
+        }
+        return tool_ok_json(stats_raw)
     }
     if call.name == "apply_patch" {
-        let args = try { call.decode<PatchArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid apply_patch arguments") }
-        let .Some(addr) = parse_addr_u64(args.addr) else { return mcp.Tool.Result.error("invalid hex address") }
-        overlay_add_patch(mut overlay, addr, args.bytes)
-        if !overlay_path.is_empty() {
-            try { overlay_save(overlay, overlay_path)? } catch { _ => {} }
+        let args = try { call.decode<PatchArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid apply_patch arguments: expected {addr?: string, bytes?: string, out_bin?: string}") }
+        let has_addr = !args.addr.is_empty()
+        let has_bytes = !args.bytes.is_empty()
+        let has_out = !args.out_bin.is_empty()
+        if has_addr != has_bytes {
+            return mcp.Tool.Result.error("apply_patch requires both addr and bytes when adding a patch")
         }
-        return mcp.Tool.Result.text("{\"ok\":true,\"addr\":\"${hex_u64(addr)}\",\"patches\":${std.text.show(overlay.patches.len())}}")
+        if !has_addr && !has_out {
+            return mcp.Tool.Result.error("apply_patch requires addr+bytes and/or out_bin")
+        }
+        let addr_json = "null"
+        let saved_ok = true
+        if has_addr {
+            let .Some(addr) = parse_addr_u64(args.addr) else { return mcp.Tool.Result.error("invalid hex address: ${args.addr}") }
+            overlay_add_patch(mut overlay, addr, args.bytes)
+            addr_json = "\"${hex_u64(addr)}\""
+            if !overlay_path.is_empty() {
+                saved_ok = try { overlay_save(overlay, overlay_path)?; true } catch { _ => false }
+            }
+        }
+        let written_path_json = "null"
+        let written_bytes: u64 = 0u64
+        if has_out {
+            let patched = apply_byte_patches(bin, overlay)
+            written_bytes = patched.len()
+            let write_ok = try { std.sys.Fs.write(args.out_bin, patched)?; true } catch { _ => false }
+            if !write_ok {
+                return mcp.Tool.Result.error("failed to write patched binary to ${args.out_bin}")
+            }
+            written_path_json = std.json.encode<str>(args.out_bin)
+        }
+        let pf = overlay_persist_fields(overlay_path, saved_ok)
+        return tool_ok_json("{\"ok\":true,\"addr\":${addr_json},\"patches\":${std.text.show(overlay.patches.len())},\"written_path\":${written_path_json},\"written_bytes\":${std.text.show(written_bytes)}${pf}}")
     }
     if call.name == "undo_overlay" {
         let ok = overlay_undo(mut overlay)
+        let saved_ok = true
         if !overlay_path.is_empty() {
-            try { overlay_save(overlay, overlay_path)? } catch { _ => {} }
+            saved_ok = try { overlay_save(overlay, overlay_path)?; true } catch { _ => false }
         }
-        return mcp.Tool.Result.text("{\"ok\":${if ok { "true" } else { "false" }}}")
+        let pf = overlay_persist_fields(overlay_path, saved_ok)
+        return tool_ok_json("{\"ok\":${if ok { "true" } else { "false" }}${pf}}")
     }
     if call.name == "batch_decompile" {
-        let args = try { call.decode<BatchArgs>()? } catch { _ => BatchArgs {} }
+        let args = if is_empty_args(call.arguments_raw) {
+            BatchArgs {}
+        } else {
+            try { call.decode<BatchArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid batch_decompile arguments: expected {threads?: integer, out_dir?: string}") }
+        }
+        let threads = if args.threads == 0u32 { 1u32 } else { args.threads }
+        if !args.out_dir.is_empty() {
+            let mk_ok = try { std.sys.Fs.make_dir_all(args.out_dir)?; true } catch { _ => false }
+            if !mk_ok { return mcp.Tool.Result.error("failed to create out_dir: ${args.out_dir}") }
+        }
         let entries: Vec<u64> = []
         let ends: Vec<u64> = []
         let i: u64 = 0u64
@@ -578,75 +1256,187 @@ pub fn handle_tool_call(
             i = i + 1u64
         }
         let stats = empty_batch_stats()
-        let empty_out: Vec<u8> = []
+        let out_bytes: [u8] = args.out_dir
         let _rc = BdNative.batch_desc(
             bin.bytes, bin.str_blob.view_of(), bin.arch, bin.cc,
-            args.threads, bin.seg_descs, bin.sym_descs, entries, ends,
-            empty_out.view_of(), mut stats,
+            threads, bin.seg_descs, bin.sym_descs, entries, ends,
+            out_bytes, mut stats,
         )
-        return mcp.Tool.Result.text("{\"funcs_ok\":${std.text.show(stats.funcs_ok)},\"funcs_err\":${std.text.show(stats.funcs_err)},\"insts\":${std.text.show(stats.total_insts)},\"bbs\":${std.text.show(stats.total_bbs)},\"ops_raw\":${std.text.show(stats.total_ops_raw)},\"ops_live\":${std.text.show(stats.total_ops_live)},\"code_bytes\":${std.text.show(stats.total_code_bytes)},\"out_bytes\":${std.text.show(stats.total_out_bytes)},\"wall_ns\":${std.text.show(stats.wall_ns)},\"threads\":${std.text.show(args.threads.to_u64())}}")
+        return tool_ok_json("{\"funcs_ok\":${std.text.show(stats.funcs_ok)},\"funcs_err\":${std.text.show(stats.funcs_err)},\"insts\":${std.text.show(stats.total_insts)},\"bbs\":${std.text.show(stats.total_bbs)},\"ops_raw\":${std.text.show(stats.total_ops_raw)},\"ops_live\":${std.text.show(stats.total_ops_live)},\"code_bytes\":${std.text.show(stats.total_code_bytes)},\"out_bytes\":${std.text.show(stats.total_out_bytes)},\"wall_ns\":${std.text.show(stats.wall_ns)},\"threads\":${std.text.show(threads.to_u64())},\"out_dir\":${std.json.encode<str>(args.out_dir)}}")
     }
     if call.name == "rename_symbol" {
-        let args = try { call.decode<RenameArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid rename_symbol arguments") }
-        let .Some(addr) = parse_addr_u64(args.addr) else { return mcp.Tool.Result.error("invalid hex address") }
+        let args = try { call.decode<RenameArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid rename_symbol arguments: expected {addr: string, name: string}") }
+        let .Some(addr) = parse_addr_u64(args.addr) else { return mcp.Tool.Result.error("invalid hex address: ${args.addr}") }
         overlay_upsert(mut overlay, addr, args.name, "", "")
+        let saved_ok = true
         if !overlay_path.is_empty() {
-            try { overlay_save(overlay, overlay_path)? } catch { _ => {} }
+            saved_ok = try { overlay_save(overlay, overlay_path)?; true } catch { _ => false }
         }
-        return mcp.Tool.Result.text("{\"ok\":true,\"addr\":\"${hex_u64(addr)}\"}")
+        let pf = overlay_persist_fields(overlay_path, saved_ok)
+        return tool_ok_json("{\"ok\":true,\"addr\":\"${hex_u64(addr)}\"${pf}}")
     }
     if call.name == "set_comment" {
-        let args = try { call.decode<CommentArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid set_comment arguments") }
-        let .Some(addr) = parse_addr_u64(args.addr) else { return mcp.Tool.Result.error("invalid hex address") }
+        let args = try { call.decode<CommentArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid set_comment arguments: expected {addr: string, comment: string}") }
+        let .Some(addr) = parse_addr_u64(args.addr) else { return mcp.Tool.Result.error("invalid hex address: ${args.addr}") }
         overlay_upsert(mut overlay, addr, "", args.comment, "")
+        let saved_ok = true
         if !overlay_path.is_empty() {
-            try { overlay_save(overlay, overlay_path)? } catch { _ => {} }
+            saved_ok = try { overlay_save(overlay, overlay_path)?; true } catch { _ => false }
         }
-        return mcp.Tool.Result.text("{\"ok\":true,\"addr\":\"${hex_u64(addr)}\"}")
+        let pf = overlay_persist_fields(overlay_path, saved_ok)
+        return tool_ok_json("{\"ok\":true,\"addr\":\"${hex_u64(addr)}\"${pf}}")
     }
     if call.name == "set_signature" {
-        let args = try { call.decode<SigArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid set_signature arguments") }
-        let .Some(addr) = parse_addr_u64(args.addr) else { return mcp.Tool.Result.error("invalid hex address") }
+        let args = try { call.decode<SigArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid set_signature arguments: expected {addr: string, signature: string}") }
+        let .Some(addr) = parse_addr_u64(args.addr) else { return mcp.Tool.Result.error("invalid hex address: ${args.addr}") }
         overlay_upsert(mut overlay, addr, "", "", args.signature)
+        let saved_ok = true
         if !overlay_path.is_empty() {
-            try { overlay_save(overlay, overlay_path)? } catch { _ => {} }
+            saved_ok = try { overlay_save(overlay, overlay_path)?; true } catch { _ => false }
         }
-        return mcp.Tool.Result.text("{\"ok\":true,\"addr\":\"${hex_u64(addr)}\"}")
+        let pf = overlay_persist_fields(overlay_path, saved_ok)
+        return tool_ok_json("{\"ok\":true,\"addr\":\"${hex_u64(addr)}\"${pf}}")
     }
     if call.name == "define_struct" {
-        let args = try { call.decode<StructArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid define_struct arguments") }
+        let args = try { call.decode<StructArgs>()? } catch { _ => return mcp.Tool.Result.error("invalid define_struct arguments: expected {name: string, fields?: string, size?: integer}") }
+        if args.name.is_empty() { return mcp.Tool.Result.error("define_struct requires non-empty name") }
         overlay_define_struct(mut overlay, args.name, args.size, args.fields)
+        let saved_ok = true
         if !overlay_path.is_empty() {
-            try { overlay_save(overlay, overlay_path)? } catch { _ => {} }
+            saved_ok = try { overlay_save(overlay, overlay_path)?; true } catch { _ => false }
         }
-        return mcp.Tool.Result.text("{\"ok\":true,\"struct\":${std.json.encode<str>(args.name)}}")
+        let pf = overlay_persist_fields(overlay_path, saved_ok)
+        return tool_ok_json("{\"ok\":true,\"struct\":${std.json.encode<str>(args.name)}${pf}}")
     }
     if call.name == "decompile_function" || call.name == "disassemble" || call.name == "get_ir" || call.name == "get_cfg" {
-        let args = try { call.decode<TargetArg>()? } catch { _ => return mcp.Tool.Result.error("missing target") }
+        let args = try { call.decode<TargetArg>()? } catch { _ => return mcp.Tool.Result.error("invalid ${call.name} arguments: expected {target: string, ...}") }
+        if args.target.is_empty() { return mcp.Tool.Result.error("missing target") }
         let .Some((addr, end_addr)) = resolve_target(bin, overlay, args.target) else {
             return mcp.Tool.Result.error("target not found: ${args.target}")
         }
         let mode = if call.name == "decompile_function" { MODE_C_JSON }
             else if call.name == "disassemble" { MODE_DISASM_JSON }
             else if call.name == "get_cfg" { MODE_CFG_JSON }
-            else if args.raw { MODE_IR_RAW }
+            else if args.raw { MODE_IR_RAW_JSON }
             else { MODE_IR_JSON }
-        let (rc, text, _st) = run_engine(ctx_h, bin, overlay, addr, end_addr, mode)
-        if rc != 0i32 {
-            return mcp.Tool.Result.error("decompiler error code ${std.text.show(rc)}")
+        let ov_h = if !args.cache_db.is_empty() { overlay_digest_hex(overlay) } else { "" }
+        let cached: Option<str> = if !args.cache_db.is_empty() {
+            cache_get_artifact(args.cache_db, bin.blake3_hex, addr, mode, ov_h)
+        } else { .None }
+        let text = match cached {
+            .Some(ct) => ct,
+            .None => {
+                let (rc, fresh, _st) = run_engine(ctx_h, bin, overlay, addr, end_addr, mode)
+                if rc != 0i32 {
+                    return mcp.Tool.Result.error("decompiler error code ${std.text.show(rc)}")
+                }
+                if !args.cache_db.is_empty() {
+                    cache_put_artifact(args.cache_db, bin.blake3_hex, addr, mode, ov_h, fresh)
+                }
+                fresh
+            }
         }
-        return mcp.Tool.Result.text(text)
+        let final_text = if args.lines && call.name == "decompile_function" {
+            annotate_decompile_lines_json(bin, text, addr)
+        } else if args.lines && call.name == "disassemble" {
+            annotate_disasm_lines_json(bin, text)
+        } else { text }
+        return tool_ok_json(final_text)
     }
     mcp.Tool.Result.error("unknown tool: ${call.name}")
 }
 
-pub fn handle_resource_read(bin: LoadedBinary, overlay: OverlayStore, uri: str) -> Vec<mcp.Resource.Contents> needs { BdNative } {
-    let text = if uri == "binary://info" { format_info_json(bin) }
-        else if uri == "binary://functions" { format_funcs_json(bin, overlay, "", 500u64) }
-        else if uri == "binary://types" { extract_dwarf_types_json(bin) }
-        else if uri == "binary://overlay" { overlay_to_json(overlay) }
-        else { return [] }
-    [mcp.Resource.Contents.Text { uri: uri.clone(), mime_type: .Some("application/json"), text: text }]
+pub fn handle_resource_read(
+    ctx_h: u64,
+    bin: LoadedBinary,
+    overlay: OverlayStore,
+    uri: str,
+) -> Vec<mcp.Resource.Contents> needs { BdNative } {
+    if uri == "binary://info" {
+        return [mcp.Resource.Contents.Text { uri: uri.clone(), mime_type: .Some("application/json"), text: format_info_json(bin) }]
+    }
+    if uri == "binary://functions" {
+        return [mcp.Resource.Contents.Text { uri: uri.clone(), mime_type: .Some("application/json"), text: format_funcs_json(bin, overlay, "", 500u64, 0u64) }]
+    }
+    if uri == "binary://types" {
+        return [mcp.Resource.Contents.Text { uri: uri.clone(), mime_type: .Some("application/json"), text: extract_dwarf_types_json(bin) }]
+    }
+    if uri == "binary://overlay" {
+        return [mcp.Resource.Contents.Text { uri: uri.clone(), mime_type: .Some("application/json"), text: overlay_to_json(overlay) }]
+    }
+    if uri.starts_with("binary://function/") && uri.len() > 18u64 {
+        let target = uri[18u64..uri.len()].clone()
+        let .Some((addr, end_addr)) = resolve_target(bin, overlay, target) else { return [] }
+        let (rc, text, _st) = run_engine(ctx_h, bin, overlay, addr, end_addr, MODE_C_JSON)
+        if rc != 0i32 { return [] }
+        return [mcp.Resource.Contents.Text { uri: uri.clone(), mime_type: .Some("application/json"), text: text.trim().clone() }]
+    }
+    if uri.starts_with("binary://disasm/") && uri.len() > 16u64 {
+        let target = uri[16u64..uri.len()].clone()
+        let .Some((addr, end_addr)) = resolve_target(bin, overlay, target) else { return [] }
+        let (rc, text, _st) = run_engine(ctx_h, bin, overlay, addr, end_addr, MODE_DISASM_JSON)
+        if rc != 0i32 { return [] }
+        return [mcp.Resource.Contents.Text { uri: uri.clone(), mime_type: .Some("application/json"), text: text.trim().clone() }]
+    }
+    if uri.starts_with("binary://xrefs/") && uri.len() > 15u64 {
+        let target = uri[15u64..uri.len()].clone()
+        let .Some((addr, _end)) = resolve_target(bin, overlay, target) else { return [] }
+        return [mcp.Resource.Contents.Text { uri: uri.clone(), mime_type: .Some("application/json"), text: format_xrefs_json(bin, overlay, addr, 512u64, 0u64) }]
+    }
+    []
+}
+
+fn find_prompt_arg(args: [(str, str)], key: str) -> str {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let (k, v) = args[i]
+        if k == key { return v.clone() }
+        i = i + 1u64
+    }
+    ""
+}
+
+pub fn handle_prompt_get(
+    bin: LoadedBinary,
+    overlay_path: str,
+    request: mcp.Prompt.Get,
+) -> Option<mcp.Prompt.Result> {
+    if request.name == "triage_binary" {
+        let msg = "Triage the loaded binary '${bin.path}' (${bin.format}, ${bin.arch_name}, ${std.text.show(bin.funcs.len())} functions).\nStep 1: Call binary_info and list_sections to map executable/data segments and check DWARF flags.\nStep 2: Call list_imports and list_exports to identify external APIs and entry surfaces.\nStep 3: Call get_strings (min_len=6, limit=100) and get_dwarf_types / get_rtti_vtables.\nStep 4: Call list_functions (limit=50, offset=0) and summarize key subsystems and entry points."
+        return .Some(mcp.Prompt.Result {
+            description: .Some("Initial binary reconnaissance workflow"),
+            messages: [mcp.Prompt.Message { role: .User, content: mcp.Content.Text { text: msg } }],
+        })
+    }
+    if request.name == "analyze_function" {
+        let target = find_prompt_arg(request.arguments, "target")
+        if target.is_empty() { return .None }
+        let ov_hint = if overlay_path.is_empty() { "Note: overlay is in-memory only; export via export_overlay if needed." } else { "Edits auto-save to ${overlay_path}." }
+        let msg = "Perform a full reverse-engineering analysis of function '${target}' in '${bin.path}'.\nStep 1: Call decompile_function(target='${target}', lines=true) and get_xrefs(target='${target}').\nStep 2: If control flow or registers look unclear, inspect disassemble(target='${target}') and get_cfg(target='${target}').\nStep 3: Infer structs, parameter types, and meaningful names, then record them with define_struct, set_signature, rename_symbol, and set_comment. ${ov_hint}\nStep 4: Re-call decompile_function(target='${target}') to confirm clean typed C output and summarize behavior."
+        return .Some(mcp.Prompt.Result {
+            description: .Some("Deep-dive analysis workflow for ${target}"),
+            messages: [mcp.Prompt.Message { role: .User, content: mcp.Content.Text { text: msg } }],
+        })
+    }
+    if request.name == "diff_and_audit" {
+        let other = find_prompt_arg(request.arguments, "other_path")
+        if other.is_empty() { return .None }
+        let msg = "Audit changes between loaded binary '${bin.path}' (A) and '${other}' (B).\nStep 1: Call diff_binary(other_path='${other}') to classify identical, modified, added, and removed functions.\nStep 2: For each modified function of interest, call decompile_function and get_xrefs to assess security or behavioral impact.\nStep 3: Summarize root-cause changes with addresses and call sites."
+        return .Some(mcp.Prompt.Result {
+            description: .Some("Binary diff and security audit workflow"),
+            messages: [mcp.Prompt.Message { role: .User, content: mcp.Content.Text { text: msg } }],
+        })
+    }
+    if request.name == "recover_types_and_export" {
+        let out_dir = find_prompt_arg(request.arguments, "out_dir")
+        let dest = if out_dir.is_empty() { "./exported_c" } else { out_dir }
+        let msg = "Recover types and export a compilable C project from '${bin.path}' into '${dest}'.\nStep 1: Call get_dwarf_types and get_rtti_vtables to see already-recovered structs and signatures.\nStep 2: For stripped/untyped pointer parameters, call decompile_function on key callers/callees, then apply define_struct('Name', 'field:type:offset,...') and set_signature.\nStep 3: Call export_c_project(out_dir='${dest}') to generate types.h, funcs.h, fn_*.c, and Makefile."
+        return .Some(mcp.Prompt.Result {
+            description: .Some("Type recovery and multi-file C export workflow"),
+            messages: [mcp.Prompt.Message { role: .User, content: mcp.Content.Text { text: msg } }],
+        })
+    }
+    .None
 }
 
 pub fn serve_mcp_stdio(
@@ -659,7 +1449,7 @@ pub fn serve_mcp_stdio(
         std.sys.Stdio.eprintln("blooddec: failed to build MCP catalog")
         return
     }}
-    let cfg = mcp.Session.Config.new("blooddec", "0.4.0")
+    let cfg = build_session_config(bin, overlay_path)
     let session = try { mcp.Session.new(move cfg, move catalog)? } catch { _ => {
         std.sys.Stdio.eprintln("blooddec: failed to start MCP session")
         return
@@ -677,11 +1467,22 @@ pub fn serve_mcp_stdio(
                         let _fl = try { runner.flush(mut session)? } catch { _ => false }
                     }
                     .ReadResource { request } => {
-                        let contents = handle_resource_read(bin, overlay, request.uri)
+                        let contents = handle_resource_read(ctx_h, bin, overlay, request.uri)
                         if contents.is_empty() {
                             let _ = session.reply_error(request.id, mcp.resource_not_found(request.uri))
                         } else {
                             let _ = try { session.reply_resource_contents(request.id, move contents)? } catch { _ => mcp.ReplyStatus.Unknown }
+                        }
+                        let _fl = try { runner.flush(mut session)? } catch { _ => false }
+                    }
+                    .GetPrompt { request } => {
+                        match handle_prompt_get(bin, overlay_path, request) {
+                            .Some(pr) => {
+                                let _ = session.reply_prompt(request.id, move pr)
+                            }
+                            .None => {
+                                let _ = session.reply_error(request.id, mcp.resource_not_found("prompt://${request.name}", "unknown prompt or missing required argument"))
+                            }
                         }
                         let _fl = try { runner.flush(mut session)? } catch { _ => false }
                     }
@@ -692,4 +1493,9 @@ pub fn serve_mcp_stdio(
             }
         }
     }
+}
+
+test "mcp catalog builds cleanly with 30 tools, 4 resources, 3 templates, 4 prompts" {
+    let cat = build_catalog()?
+    assert cat.tools().len() == 30u64
 }

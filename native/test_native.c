@@ -366,6 +366,26 @@ int main(void) {
         printf("LOAD-ACROSS-STORE REGRESSION: OK!\n");
     }
 
+    // Regression: mode 9 (MODE_IR_RAW_JSON) emits unoptimized IR JSON with raw=true
+    {
+        uint64_t olen_opt = 0, olen_raw = 0;
+        bd_stats_c st_opt = {0}, st_raw = {0};
+        bd_mem_seg seg = { 0x401000, sizeof(FN_FRAME), FN_FRAME, 5, 0 };
+        assert(bd_api_run_single(ctx, FN_FRAME, sizeof(FN_FRAME), BD_ARCH_X86_64, BD_CC_SYSV_AMD64,
+                                 &seg, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                                 0x401000, 0x401000 + sizeof(FN_FRAME), 6, out, sizeof(out), &olen_opt, &st_opt) == BD_OK);
+        assert(strstr((const char *)out, "\"raw\":false") != NULL);
+        assert(st_opt.opt_iters > 0);
+        assert(bd_api_run_single(ctx, FN_FRAME, sizeof(FN_FRAME), BD_ARCH_X86_64, BD_CC_SYSV_AMD64,
+                                 &seg, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                                 0x401000, 0x401000 + sizeof(FN_FRAME), 9, out, sizeof(out), &olen_raw, &st_raw) == BD_OK);
+        assert(strstr((const char *)out, "\"raw\":true") != NULL);
+        assert(st_raw.opt_iters == 0);
+        assert(st_raw.ops_live == st_raw.ops_raw);
+        assert(st_raw.ops_live > st_opt.ops_live);
+        printf("IR-RAW-JSON REGRESSION (raw=%u > opt=%u): OK!\n", st_raw.ops_live, st_opt.ops_live);
+    }
+
     bd_api_ctx_free(ctx);
     printf("ALL NATIVE TESTS PASSED!\n");
     return 0;

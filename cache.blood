@@ -51,14 +51,21 @@ pub fn cache_put_artifact(path: str, bin_hash: str, addr: u64, mode: i32, ov_has
     BdNative.cache_close(h)
 }
 
-pub fn cache_stats_json(path: str, bin_hash: str) -> str needs { BdNative } {
-    if path.is_empty() { return "{\"enabled\":false,\"cached_entries\":0}\n" }
+pub fn cache_count_entries(path: str, bin_hash: str) -> i64 needs { BdNative } {
+    if path.is_empty() || bin_hash.is_empty() { return 0i64 }
     let pb: [u8] = path
     let h = BdNative.cache_open(pb)
-    if h == 0u64 { return "{\"enabled\":false,\"error\":\"open_failed\"}\n" }
+    if h == 0u64 { return -1i64 }
     let bh: [u8] = bin_hash
     let cnt = BdNative.cache_count(h, bh)
     BdNative.cache_close(h)
+    cnt
+}
+
+pub fn cache_stats_json(path: str, bin_hash: str) -> str needs { BdNative } {
+    if path.is_empty() { return "{\"enabled\":false,\"cached_entries\":0}\n" }
+    let cnt = cache_count_entries(path, bin_hash)
+    if cnt < 0i64 { return "{\"enabled\":false,\"error\":\"open_failed\"}\n" }
     "{\"enabled\":true,\"path\":${std.json.encode<str>(path)},\"blake3\":${std.json.encode<str>(bin_hash)},\"cached_entries\":${std.text.show(cnt)}}\n"
 }
 

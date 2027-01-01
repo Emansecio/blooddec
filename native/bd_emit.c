@@ -1356,7 +1356,9 @@ void bd_emit_ir(bd_ctx *ctx, const bd_image *img, bd_strbuf *sb, int heap, int a
 
     bd_sb_append(sb, "{\"entry\":\"", heap);
     bd_sb_hex(sb, f->entry_vaddr, heap);
-    bd_sb_append(sb, "\",\"ops_raw\":", heap);
+    bd_sb_append(sb, "\",\"raw\":", heap);
+    bd_sb_append(sb, (as_json == 2) ? "true" : "false", heap);
+    bd_sb_append(sb, ",\"ops_raw\":", heap);
     bd_sb_u64(sb, f->ops_raw, heap);
     bd_sb_append(sb, ",\"ops_live\":", heap);
     bd_sb_u64(sb, f->ops_live, heap);

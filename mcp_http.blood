@@ -36,11 +36,21 @@ fn dispatch_mcp_body_bytes(
                     let _ = session.reply_tool(call.id, move res)
                 }
                 .ReadResource { request } => {
-                    let contents = handle_resource_read(bin, overlay, request.uri)
+                    let contents = handle_resource_read(ctx_h, bin, overlay, request.uri)
                     if contents.is_empty() {
                         let _ = session.reply_error(request.id, mcp.resource_not_found(request.uri))
                     } else {
                         let _ = try { session.reply_resource_contents(request.id, move contents)? } catch { _ => mcp.ReplyStatus.Unknown }
+                    }
+                }
+                .GetPrompt { request } => {
+                    match handle_prompt_get(bin, overlay_path, request) {
+                        .Some(pr) => {
+                            let _ = session.reply_prompt(request.id, move pr)
+                        }
+                        .None => {
+                            let _ = session.reply_error(request.id, mcp.resource_not_found("prompt://${request.name}", "unknown prompt or missing required argument"))
+                        }
                     }
                 }
                 _ => {}
@@ -113,21 +123,21 @@ pub fn serve_mcp_http(
     mut overlay: OverlayStore,
     overlay_path: str,
     port: u16,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, BdNative } {
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, BdNative } {
     let lfd = BdNative.http_listen(port.to_u32())
     if lfd < 0i32 {
         std.sys.Stdio.eprintln("blooddec: failed to bind 127.0.0.1:${std.text.show(port.to_u64())}")
-        return
+        return false
     }
     defer BdNative.http_close(lfd)
-    std.sys.Stdio.eprintln("blooddec mcp-http listening on http://127.0.0.1:${std.text.show(port.to_u64())}/mcp (keep-alive, gzip/deflate, 25 tools, 4 resources)")
+    std.sys.Stdio.eprintln("blooddec ${BLOODDEC_VERSION} mcp-http listening on http://127.0.0.1:${std.text.show(port.to_u64())}/mcp (keep-alive, gzip/deflate, 30 tools, 4 resources, 3 templates, 4 prompts)")
 
     let rx_buf = Vec.filled<u8>(262144u64, 0u8)
     let sid_buf = Vec.filled<u8>(64u64, 0u8)
     let id_buf = Vec.filled<u8>(128u64, 0u8)
-    let tools_cache = Vec.filled<u8>(16384u64, 0u8)
+    let tools_cache = Vec.filled<u8>(131072u64, 0u8)
     let tools_len: u64 = 0u64
-    let res_cache = Vec.filled<u8>(4096u64, 0u8)
+    let res_cache = Vec.filled<u8>(16384u64, 0u8)
     let res_len: u64 = 0u64
 
     let sessions: Vec<HttpSessionEntry> = []
@@ -184,7 +194,7 @@ pub fn serve_mcp_http(
                             send_empty_http(cfd, 500i32, 0u32)
                             break
                         }}
-                        let scfg = mcp.Session.Config.new("blooddec", "0.4.2")
+                        let scfg = build_session_config(bin, overlay_path)
                         let sess = try { mcp.Session.new(move scfg, move cat)? } catch { _ => {
                             send_empty_http(cfd, 500i32, 0u32)
                             break
@@ -202,4 +212,5 @@ pub fn serve_mcp_http(
         }
         BdNative.http_close(cfd)
     }
+    true
 }

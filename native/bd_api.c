@@ -72,7 +72,7 @@ int32_t bd_api_run_single(
     img.sig_overrides = sigs;
     img.n_sig_overrides = (uint32_t)n_sigs;
 
-    int do_opt = (mode != 2 && mode != 3 && mode != 5);
+    int do_opt = (mode != 2 && mode != 3 && mode != 5 && mode != 9);
     int do_struct = (mode == 0 || mode == 1);
 
     uint64_t t0 = now_ns();
@@ -101,6 +101,7 @@ int32_t bd_api_run_single(
     case 6: bd_emit_ir(ctx, &img, &sb, 0, 1); break;
     case 7: bd_emit_cfg(ctx, &img, &sb, 0, 0); break;
     case 8: bd_emit_cfg(ctx, &img, &sb, 0, 1); break;
+    case 9: bd_emit_ir(ctx, &img, &sb, 0, 2); break;
     default: bd_emit_c(ctx, &img, &sb, 0, 0); break;
     }
     uint64_t t2 = now_ns();
@@ -631,7 +632,7 @@ static int32_t run_desc_impl(
     img.structs = m_structs;
     img.n_structs = (uint32_t)rst;
 
-    int do_opt = (mode != 2 && mode != 3 && mode != 5);
+    int do_opt = (mode != 2 && mode != 3 && mode != 5 && mode != 9);
     int do_struct = (mode == 0 || mode == 1);
     uint64_t t0 = now_ns();
     bd_status st = bd_analyze_func(ctx, &img, entry_vaddr, max_end_vaddr, do_opt, do_struct);
@@ -654,6 +655,7 @@ static int32_t run_desc_impl(
         case 6: bd_emit_ir(ctx, &img, &sb, 0, 1); break;
         case 7: bd_emit_cfg(ctx, &img, &sb, 0, 0); break;
         case 8: bd_emit_cfg(ctx, &img, &sb, 0, 1); break;
+        case 9: bd_emit_ir(ctx, &img, &sb, 0, 2); break;
         default: bd_emit_c(ctx, &img, &sb, 0, 0); break;
         }
         ctx->func.elapsed_ns = now_ns() - t0;

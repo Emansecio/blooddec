@@ -19,7 +19,7 @@ ALL_DEPS := $(NATIVE_OBJS:.o=.d) $(TEST_OBJ:.o=.d)
 SLEIGH_HDRS := native/bd_sleigh_mips32.h native/bd_sleigh_ppc32.h native/bd_sleigh_arm32.h
 NATIVE_LIB := native/libbd_native.a
 
-.PHONY: all build dev check test test-c sleigh corpus mcp-verify roundtrip bench clean
+.PHONY: all build dev check test test-c sleigh corpus mcp-verify agent-verify roundtrip bench clean
 
 all: build
 
@@ -69,6 +69,9 @@ corpus:
 
 mcp-verify: build corpus
 	python3 bench/verify_mcp.py build/blooddec build/suite_O2
+
+agent-verify: build corpus
+	python3 bench/verify_agent_dx.py build/blooddec
 
 roundtrip: build corpus
 	python3 bench/verify_roundtrip.py build/blooddec build/suite_O0 build/suite_O2
