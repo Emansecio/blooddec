@@ -46,6 +46,9 @@ Package {
             "bd_api_trace_run",
             "bd_api_analyze_artifact",
             "bd_api_analyze_js",
+            "bd_api_inspect_container_file",
+            "bd_api_analyze_artifact_file",
+            "bd_api_analyze_js_file",
         ]
         common: Link {
             libs: ["bd_native", "sqlite3", "z"]

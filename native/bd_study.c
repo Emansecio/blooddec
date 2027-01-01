@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -531,6 +532,35 @@ int32_t bd_api_inspect_container(
     return rc;
 }
 
+int32_t bd_api_inspect_container_file(
+    const uint8_t *path, size_t path_len,
+    const uint8_t *extract_member, size_t extract_len,
+    const uint8_t *out_path, size_t out_path_len,
+    uint8_t *out_buf, size_t out_cap,
+    uint64_t *out_len
+) {
+    if (!path || path_len == 0 || path_len >= 1024 || !out_len) return -1;
+    char pbuf[1024];
+    memcpy(pbuf, path, path_len);
+    pbuf[path_len] = '\0';
+    int fd = open(pbuf, O_RDONLY);
+    if (fd < 0) return -3;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -3; }
+    size_t fsz = (size_t)st.st_size;
+    if (fsz == 0) {
+        close(fd);
+        static const uint8_t empty_b = 0;
+        return bd_api_inspect_container(&empty_b, 0, extract_member, extract_len, out_path, out_path_len, out_buf, out_cap, out_len);
+    }
+    void *map = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return -3;
+    int32_t rc = bd_api_inspect_container((const uint8_t *)map, fsz, extract_member, extract_len, out_path, out_path_len, out_buf, out_cap, out_len);
+    munmap(map, fsz);
+    return rc;
+}
+
 // ============================================================================
 // 3. Reconstructed C Verifier (fork + execvp, NO shell, strict timeout)
 // ============================================================================
@@ -942,6 +972,7 @@ int32_t bd_api_trace_run(
     int exited = 0;
     int exit_code = -1;
     uint64_t deadline = mono_ms() + timeout_ms;
+    long poll_ns = 50000L; // start at 50 us, double up to 1 ms
 
     ptrace(PTRACE_CONT, pid, 0, 0);
 
@@ -952,10 +983,12 @@ int32_t bd_api_trace_run(
                 timed_out = 1;
                 break;
             }
-            struct timespec slp = { 0, 1000000 };
+            struct timespec slp = { 0, poll_ns };
             nanosleep(&slp, NULL);
+            if (poll_ns < 1000000L) poll_ns <<= 1;
             continue;
         }
+        poll_ns = 50000L;
         if (w != pid) break;
         if (WIFEXITED(status)) {
             exited = 1;

@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 // ============================================================================
@@ -713,14 +715,41 @@ int32_t bd_api_analyze_artifact(
 // Public C11 API: bd_api_analyze_js (Fast Static JS/Electron Bundle Analyzer)
 // ============================================================================
 
-static int str_list_contains(const char **arr, size_t *lens, size_t n, const char *s, size_t sl) {
+typedef struct {
+    const char *ptr[256];
+    uint16_t len[256];
+    uint16_t count;
+    uint16_t ht[512]; // 1-based index into ptr/len, 0 = empty (O(1) dedup, 0 malloc)
+} js_strset;
+
+static inline uint32_t js_fnv1a_32(const char *s, size_t n) {
+    uint32_t h = 2166136261u;
     for (size_t i = 0; i < n; i++) {
-        if (lens[i] == sl && memcmp(arr[i], s, sl) == 0) return 1;
+        h ^= (uint8_t)s[i];
+        h *= 16777619u;
     }
-    return 0;
+    return h;
 }
 
-static size_t scan_quoted_str(const char *s, size_t len, size_t pos, const char **out_ptr, size_t *out_len) {
+static inline void js_set_add(js_strset *st, const char *s, size_t sl) {
+    if (st->count >= 256 || sl == 0 || sl > 256) return;
+    uint32_t slot = js_fnv1a_32(s, sl) & 511u;
+    for (uint32_t probe = 0; probe < 512u; probe++) {
+        uint16_t idx = st->ht[slot];
+        if (idx == 0) {
+            uint16_t ni = st->count++;
+            st->ptr[ni] = s;
+            st->len[ni] = (uint16_t)sl;
+            st->ht[slot] = (uint16_t)(ni + 1u);
+            return;
+        }
+        uint16_t ei = (uint16_t)(idx - 1u);
+        if (st->len[ei] == sl && memcmp(st->ptr[ei], s, sl) == 0) return;
+        slot = (slot + 1u) & 511u;
+    }
+}
+
+static inline size_t scan_quoted_str(const char *s, size_t len, size_t pos, const char **out_ptr, size_t *out_len) {
     while (pos < len && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r')) pos++;
     if (pos >= len || (s[pos] != '"' && s[pos] != '\'' && s[pos] != '`')) return pos;
     char q = s[pos++];
@@ -737,6 +766,13 @@ static size_t scan_quoted_str(const char *s, size_t len, size_t pos, const char 
     return start;
 }
 
+static void sb_append_js_set(bd_strbuf *sb, const js_strset *st) {
+    for (uint16_t k = 0; k < st->count; k++) {
+        if (k > 0) bd_sb_putc(sb, ',', 1);
+        sb_jstr(sb, st->ptr[k], st->len[k]);
+    }
+}
+
 int32_t bd_api_analyze_js(
     const uint8_t *data, size_t len,
     uint8_t *out_buf, size_t out_cap,
@@ -745,121 +781,169 @@ int32_t bd_api_analyze_js(
     if (!data || !out_len) return -1;
     const char *s = (const char *)data;
 
-    const char *imports[256]; size_t import_lens[256]; size_t n_imports = 0;
-    const char *urls[256];    size_t url_lens[256];    size_t n_urls = 0;
-    const char *ipcs[256];    size_t ipc_lens[256];    size_t n_ipcs = 0;
-    const char *funcs[256];   size_t func_lens[256];   size_t n_funcs = 0;
-    const char *smaps[16];    size_t smap_lens[16];    size_t n_smaps = 0;
+    js_strset imports, urls, ipcs, funcs, smaps;
+    memset(&imports, 0, sizeof(imports));
+    memset(&urls, 0, sizeof(urls));
+    memset(&ipcs, 0, sizeof(ipcs));
+    memset(&funcs, 0, sizeof(funcs));
+    memset(&smaps, 0, sizeof(smaps));
 
     size_t lines = len > 0 ? 1 : 0;
     for (size_t i = 0; i < len; i++) {
-        if (s[i] == '\n') lines++;
-
-        // require("...")
-        if (n_imports < 256 && i + 8 < len && memcmp(s + i, "require(", 8) == 0) {
-            const char *p = NULL; size_t pl = 0;
-            scan_quoted_str(s, len, i + 8, &p, &pl);
-            if (p && pl > 0 && pl < 256 && !str_list_contains(imports, import_lens, n_imports, p, pl)) {
-                imports[n_imports] = p; import_lens[n_imports++] = pl;
-            }
-        }
-        // from "..."
-        if (n_imports < 256 && i + 6 < len && memcmp(s + i, " from ", 6) == 0) {
-            const char *p = NULL; size_t pl = 0;
-            scan_quoted_str(s, len, i + 6, &p, &pl);
-            if (p && pl > 0 && pl < 256 && !str_list_contains(imports, import_lens, n_imports, p, pl)) {
-                imports[n_imports] = p; import_lens[n_imports++] = pl;
-            }
-        }
-        // URLs: http:// https:// ws:// wss://
-        if (n_urls < 256 && (
-            (i + 8 < len && memcmp(s + i, "https://", 8) == 0) ||
-            (i + 7 < len && memcmp(s + i, "http://", 7) == 0) ||
-            (i + 6 < len && memcmp(s + i, "wss://", 6) == 0) ||
-            (i + 5 < len && memcmp(s + i, "ws://", 5) == 0)
-        )) {
-            size_t u = i;
-            while (u < len && (u - i) < 256) {
-                unsigned char c = (unsigned char)s[u];
-                if (c <= 0x20 || c == '"' || c == '\'' || c == '`' || c == ')' || c == ']' || c == '}' || c == '<' || c == '>') break;
-                u++;
-            }
-            size_t ul = u - i;
-            if (ul >= 8 && !str_list_contains(urls, url_lens, n_urls, s + i, ul)) {
-                urls[n_urls] = s + i; url_lens[n_urls++] = ul;
-            }
-            i = u > i ? u - 1 : i;
-            continue;
-        }
-        // Electron IPC: ipcRenderer.invoke/send/on, ipcMain.handle/on, contextBridge.exposeInMainWorld
-        if (n_ipcs < 256 && (
-            (i + 12 < len && memcmp(s + i, "ipcRenderer.", 12) == 0) ||
-            (i + 8 < len && memcmp(s + i, "ipcMain.", 8) == 0) ||
-            (i + 30 < len && memcmp(s + i, "contextBridge.exposeInMainWorld", 31) == 0)
-        )) {
-            size_t lp = i;
-            while (lp < len && (lp - i) < 48 && s[lp] != '(' && s[lp] != '\n') lp++;
-            if (lp < len && s[lp] == '(') {
-                const char *p = NULL; size_t pl = 0;
-                scan_quoted_str(s, len, lp + 1, &p, &pl);
-                if (p && pl > 0 && pl < 160 && !str_list_contains(ipcs, ipc_lens, n_ipcs, p, pl)) {
-                    ipcs[n_ipcs] = p; ipc_lens[n_ipcs++] = pl;
+        switch ((unsigned char)s[i]) {
+            case '\n':
+                lines++;
+                break;
+            case 'r':
+                if (imports.count < 256 && i + 8 < len && memcmp(s + i, "require(", 8) == 0) {
+                    const char *p = NULL; size_t pl = 0;
+                    size_t next = scan_quoted_str(s, len, i + 8, &p, &pl);
+                    if (p && pl > 0 && pl < 256) js_set_add(&imports, p, pl);
+                    if (next > i) i = next - 1;
                 }
-            }
-        }
-        // sourceMappingURL=
-        if (n_smaps < 16 && i + 17 < len && memcmp(s + i, "sourceMappingURL=", 17) == 0) {
-            size_t u = i + 17;
-            while (u < len && s[u] != '\n' && s[u] != '\r' && s[u] != ' ' && (u - (i + 17)) < 256) u++;
-            size_t sl = u - (i + 17);
-            if (sl > 0) {
-                smaps[n_smaps] = s + i + 17; smap_lens[n_smaps++] = sl;
-            }
-        }
-        // function <ident>(
-        if (n_funcs < 256 && i + 9 < len && memcmp(s + i, "function ", 9) == 0 && (i == 0 || !isalnum((unsigned char)s[i - 1]))) {
-            size_t fn0 = i + 9;
-            while (fn0 < len && s[fn0] == ' ') fn0++;
-            size_t fn1 = fn0;
-            while (fn1 < len && (isalnum((unsigned char)s[fn1]) || s[fn1] == '_' || s[fn1] == '$') && (fn1 - fn0) < 96) fn1++;
-            if (fn1 > fn0 && fn1 < len && s[fn1] == '(') {
-                if (!str_list_contains(funcs, func_lens, n_funcs, s + fn0, fn1 - fn0)) {
-                    funcs[n_funcs] = s + fn0; func_lens[n_funcs++] = fn1 - fn0;
+                break;
+            case ' ':
+                if (imports.count < 256 && i + 6 < len && memcmp(s + i, " from ", 6) == 0) {
+                    const char *p = NULL; size_t pl = 0;
+                    size_t next = scan_quoted_str(s, len, i + 6, &p, &pl);
+                    if (p && pl > 0 && pl < 256) js_set_add(&imports, p, pl);
+                    if (next > i) i = next - 1;
                 }
-            }
+                break;
+            case 'h':
+                if (urls.count < 256 && ((i + 8 < len && memcmp(s + i, "https://", 8) == 0) ||
+                                         (i + 7 < len && memcmp(s + i, "http://", 7) == 0))) {
+                    size_t u = i + 7;
+                    while (u < len && (u - i) < 256) {
+                        unsigned char c = (unsigned char)s[u];
+                        if (c <= 0x20 || c == '"' || c == '\'' || c == '`' || c == ')' || c == ']' || c == '}' || c == '<' || c == '>') break;
+                        u++;
+                    }
+                    if (u - i >= 8) js_set_add(&urls, s + i, u - i);
+                    i = u - 1;
+                }
+                break;
+            case 'w':
+                if (urls.count < 256 && ((i + 6 < len && memcmp(s + i, "wss://", 6) == 0) ||
+                                         (i + 5 < len && memcmp(s + i, "ws://", 5) == 0))) {
+                    size_t u = i + 5;
+                    while (u < len && (u - i) < 256) {
+                        unsigned char c = (unsigned char)s[u];
+                        if (c <= 0x20 || c == '"' || c == '\'' || c == '`' || c == ')' || c == ']' || c == '}' || c == '<' || c == '>') break;
+                        u++;
+                    }
+                    if (u - i >= 8) js_set_add(&urls, s + i, u - i);
+                    i = u - 1;
+                }
+                break;
+            case 'i':
+                if (ipcs.count < 256 && ((i + 12 < len && memcmp(s + i, "ipcRenderer.", 12) == 0) ||
+                                         (i + 8 < len && memcmp(s + i, "ipcMain.", 8) == 0))) {
+                    size_t lp = i + 8;
+                    while (lp < len && (lp - i) < 48 && s[lp] != '(' && s[lp] != '\n') lp++;
+                    if (lp < len && s[lp] == '(') {
+                        const char *p = NULL; size_t pl = 0;
+                        size_t next = scan_quoted_str(s, len, lp + 1, &p, &pl);
+                        if (p && pl > 0 && pl < 160) js_set_add(&ipcs, p, pl);
+                        if (next > i) i = next - 1;
+                    }
+                }
+                break;
+            case 'c':
+                if (ipcs.count < 256 && i + 31 < len && memcmp(s + i, "contextBridge.exposeInMainWorld", 31) == 0) {
+                    size_t lp = i + 31;
+                    while (lp < len && (lp - i) < 48 && s[lp] != '(' && s[lp] != '\n') lp++;
+                    if (lp < len && s[lp] == '(') {
+                        const char *p = NULL; size_t pl = 0;
+                        size_t next = scan_quoted_str(s, len, lp + 1, &p, &pl);
+                        if (p && pl > 0 && pl < 160) js_set_add(&ipcs, p, pl);
+                        if (next > i) i = next - 1;
+                    }
+                }
+                break;
+            case 's':
+                if (smaps.count < 16 && i + 17 < len && memcmp(s + i, "sourceMappingURL=", 17) == 0) {
+                    size_t u = i + 17;
+                    while (u < len && s[u] != '\n' && s[u] != '\r' && s[u] != ' ' && (u - (i + 17)) < 256) u++;
+                    if (u > i + 17) js_set_add(&smaps, s + i + 17, u - (i + 17));
+                    i = u - 1;
+                }
+                break;
+            case 'f':
+                if (funcs.count < 256 && i + 9 < len && memcmp(s + i, "function ", 9) == 0 && (i == 0 || !isalnum((unsigned char)s[i - 1]))) {
+                    size_t fn0 = i + 9;
+                    while (fn0 < len && s[fn0] == ' ') fn0++;
+                    size_t fn1 = fn0;
+                    while (fn1 < len && (isalnum((unsigned char)s[fn1]) || s[fn1] == '_' || s[fn1] == '$') && (fn1 - fn0) < 96) fn1++;
+                    if (fn1 > fn0 && fn1 < len && s[fn1] == '(') {
+                        js_set_add(&funcs, s + fn0, fn1 - fn0);
+                        i = fn1;
+                    }
+                }
+                break;
+            default:
+                break;
         }
     }
 
     bd_strbuf sb;
     bd_sb_init_heap(&sb, 2048u);
     bd_sb_printf(&sb, 1, "{\"format\":\"javascript\",\"size_bytes\":%zu,\"lines\":%zu,\"imports\":[", len, lines);
-    for (size_t k = 0; k < n_imports; k++) {
-        if (k > 0) bd_sb_putc(&sb, ',', 1);
-        sb_jstr(&sb, imports[k], import_lens[k]);
-    }
+    sb_append_js_set(&sb, &imports);
     bd_sb_append(&sb, "],\"urls\":[", 1);
-    for (size_t k = 0; k < n_urls; k++) {
-        if (k > 0) bd_sb_putc(&sb, ',', 1);
-        sb_jstr(&sb, urls[k], url_lens[k]);
-    }
+    sb_append_js_set(&sb, &urls);
     bd_sb_append(&sb, "],\"ipc_channels\":[", 1);
-    for (size_t k = 0; k < n_ipcs; k++) {
-        if (k > 0) bd_sb_putc(&sb, ',', 1);
-        sb_jstr(&sb, ipcs[k], ipc_lens[k]);
-    }
+    sb_append_js_set(&sb, &ipcs);
     bd_sb_append(&sb, "],\"functions\":[", 1);
-    for (size_t k = 0; k < n_funcs; k++) {
-        if (k > 0) bd_sb_putc(&sb, ',', 1);
-        sb_jstr(&sb, funcs[k], func_lens[k]);
-    }
+    sb_append_js_set(&sb, &funcs);
     bd_sb_append(&sb, "],\"source_maps\":[", 1);
-    for (size_t k = 0; k < n_smaps; k++) {
-        if (k > 0) bd_sb_putc(&sb, ',', 1);
-        sb_jstr(&sb, smaps[k], smap_lens[k]);
-    }
+    sb_append_js_set(&sb, &smaps);
     bd_sb_append(&sb, "],\"limitations\":[\"Fast lexical static JS/Electron analysis (up to 256 unique items per category); dynamically constructed URLs/IPC names and eval/obfuscated strings are not executed.\"]}", 1);
 
     int32_t rc = sb_copy_out(&sb, out_buf, out_cap, out_len);
     bd_sb_free_heap(&sb);
     return rc;
+}
+
+static int32_t mmap_and_run_file(
+    const uint8_t *path, size_t path_len,
+    int32_t (*fn)(const uint8_t *, size_t, uint8_t *, size_t, uint64_t *),
+    uint8_t *out_buf, size_t out_cap, uint64_t *out_len
+) {
+    if (!path || path_len == 0 || path_len >= 1024 || !out_len) return -1;
+    char pbuf[1024];
+    memcpy(pbuf, path, path_len);
+    pbuf[path_len] = '\0';
+    int fd = open(pbuf, O_RDONLY);
+    if (fd < 0) return -3;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -3; }
+    size_t fsz = (size_t)st.st_size;
+    if (fsz == 0) {
+        close(fd);
+        static const uint8_t empty_b = 0;
+        return fn(&empty_b, 0, out_buf, out_cap, out_len);
+    }
+    void *map = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return -3;
+    int32_t rc = fn((const uint8_t *)map, fsz, out_buf, out_cap, out_len);
+    munmap(map, fsz);
+    return rc;
+}
+
+int32_t bd_api_analyze_artifact_file(
+    const uint8_t *path, size_t path_len,
+    uint8_t *out_buf, size_t out_cap,
+    uint64_t *out_len
+) {
+    return mmap_and_run_file(path, path_len, bd_api_analyze_artifact, out_buf, out_cap, out_len);
+}
+
+int32_t bd_api_analyze_js_file(
+    const uint8_t *path, size_t path_len,
+    uint8_t *out_buf, size_t out_cap,
+    uint64_t *out_len
+) {
+    return mmap_and_run_file(path, path_len, bd_api_analyze_js, out_buf, out_cap, out_len);
 }

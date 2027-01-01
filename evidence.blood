@@ -25,12 +25,12 @@ pub fn new_evidence_store() -> EvidenceStore {
 }
 
 fn count_lines_str(s: str) -> u64 {
-    let b = std.bytes.of_str(s)
-    if b.len() == 0u64 { return 0u64 }
+    let n = s.len()
+    if n == 0u64 { return 0u64 }
     let lines: u64 = 1u64
     let i: u64 = 0u64
-    while i < b.len() {
-        if b[i] == 10u8 {
+    while i < n {
+        if s.byte(i) == 10u8 {
             lines = lines + 1u64
         }
         i = i + 1u64

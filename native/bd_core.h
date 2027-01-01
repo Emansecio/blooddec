@@ -1167,6 +1167,26 @@ int32_t bd_api_analyze_js(
     uint64_t *out_len
 );
 
+int32_t bd_api_inspect_container_file(
+    const uint8_t *path, size_t path_len,
+    const uint8_t *extract_member, size_t extract_len,
+    const uint8_t *out_path, size_t out_path_len,
+    uint8_t *out_buf, size_t out_cap,
+    uint64_t *out_len
+);
+
+int32_t bd_api_analyze_artifact_file(
+    const uint8_t *path, size_t path_len,
+    uint8_t *out_buf, size_t out_cap,
+    uint64_t *out_len
+);
+
+int32_t bd_api_analyze_js_file(
+    const uint8_t *path, size_t path_len,
+    uint8_t *out_buf, size_t out_cap,
+    uint64_t *out_len
+);
+
 #ifdef __cplusplus
 }
 #endif
