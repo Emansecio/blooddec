@@ -1,0 +1,373 @@
+namespace blooddec
+
+pub const DEFAULT_AGENT_BUDGET_BYTES: u64 = 32768u64
+pub const MAX_RETAINED_EVIDENCE: u64 = 64u64
+
+pub struct EvidenceEntry {
+    pub id: str
+    pub tool: str
+    pub target: str
+    pub total_bytes: u64
+    pub total_lines: u64
+    pub payload: str
+}
+
+pub struct EvidenceStore {
+    pub next_seq: u64
+    pub entries: Vec<EvidenceEntry>
+}
+
+pub fn new_evidence_store() -> EvidenceStore {
+    EvidenceStore {
+        next_seq: 1u64,
+        entries: [],
+    }
+}
+
+fn count_lines_str(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 { return 0u64 }
+    let lines: u64 = 1u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 10u8 {
+            lines = lines + 1u64
+        }
+        i = i + 1u64
+    }
+    lines
+}
+
+fn valid_utf8_prefix_len(b: [u8], max_len: u64) -> u64 {
+    let n = if b.len() < max_len { b.len() } else { max_len }
+    // Back up past UTF-8 continuation bytes (10xxxxxx) so we never split a codepoint
+    let p = n
+    while p > 0u64 && p < b.len() && (b[p] & 0xC0u8) == 0x80u8 {
+        p = p - 1u64
+    }
+    p
+}
+
+pub fn store_evidence(mut store: EvidenceStore, tool: str, target: str, payload: str) -> str {
+    let id = "ev_${std.text.show(store.next_seq)}"
+    store.next_seq = store.next_seq + 1u64
+    let entry = EvidenceEntry {
+        id: id.clone(),
+        tool: tool.clone(),
+        target: target.clone(),
+        total_bytes: payload.len(),
+        total_lines: count_lines_str(payload),
+        payload: payload.clone(),
+    }
+    if store.entries.len() >= MAX_RETAINED_EVIDENCE {
+        // FIFO eviction: keep last MAX_RETAINED_EVIDENCE - 1 entries
+        let kept: Vec<EvidenceEntry> = []
+        let i: u64 = 1u64
+        while i < store.entries.len() {
+            kept.push(store.entries[i].clone())
+            i = i + 1u64
+        }
+        store.entries = move kept
+    }
+    store.entries.push(move entry)
+    id
+}
+
+pub fn find_evidence(store: EvidenceStore, id: str) -> Option<EvidenceEntry> {
+    let i: u64 = 0u64
+    while i < store.entries.len() {
+        if store.entries[i].id == id {
+            return .Some(store.entries[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// Applies the agent result budget (32 KiB default).
+// Fast path: when payload fits within budget and detail != "summary", returns payload untouched (zero overhead).
+pub fn apply_agent_budget(
+    mut store: EvidenceStore,
+    tool: str,
+    target: str,
+    payload: str,
+    detail: str,
+    max_bytes: u64,
+) -> str {
+    let budget = if max_bytes == 0u64 { DEFAULT_AGENT_BUDGET_BYTES } else { max_bytes }
+    let force_summary = detail == "summary"
+    let force_complete = detail == "complete"
+    if !force_summary && (force_complete || payload.len() <= budget) {
+        return payload.clone()
+    }
+    let ev_id = store_evidence(mut store, tool, target, payload)
+    let total_bytes = payload.len()
+    let total_lines = count_lines_str(payload)
+    let pb_vec = std.bytes.of_str(payload)
+    let pb: [u8] = pb_vec
+    let preview_cap: u64 = if budget > 6144u64 { 6144u64 } else if budget > 512u64 { budget / 2u64 } else { 256u64 }
+    let cut = valid_utf8_prefix_len(pb, preview_cap)
+    let preview = if cut > 0u64 {
+        try { std.text.from_utf8_slice(pb[0u64..cut])? } catch { _ => "" }
+    } else { "" }
+    let b = std.bytes.Bytes.with_capacity(preview.len() + 512u64)
+    b.push_str("{\"truncated\":true,\"evidence_id\":")
+    b.push_str(std.json.encode<str>(ev_id))
+    b.push_str(",\"tool\":")
+    b.push_str(std.json.encode<str>(tool))
+    b.push_str(",\"target\":")
+    b.push_str(std.json.encode<str>(target))
+    b.push_str(",\"total_bytes\":")
+    b.push_u64(total_bytes)
+    b.push_str(",\"total_lines\":")
+    b.push_u64(total_lines)
+    b.push_str(",\"budget_bytes\":")
+    b.push_u64(budget)
+    b.push_str(",\"returned_bytes\":")
+    b.push_u64(preview.len())
+    b.push_str(",\"preview\":")
+    b.push_str(std.json.encode<str>(preview))
+    b.push_str(",\"next\":{\"tool\":\"inspect_view\",\"arguments\":{\"evidence_id\":")
+    b.push_str(std.json.encode<str>(ev_id))
+    b.push_str(",\"mode\":\"bytes\",\"offset\":")
+    b.push_u64(cut)
+    b.push_str(",\"limit\":8192}},\"limitations\":[\"Output exceeded ")
+    b.push_u64(budget)
+    b.push_str("B agent budget (")
+    b.push_u64(total_bytes)
+    b.push_str("B total) and was retained in session as ")
+    b.push_str(ev_id)
+    b.push_str(". Call inspect_view to page or search without recomputing, or re-call with detail='complete'.\"]}")
+    try { b.to_str()? } catch { _ => "{\"truncated\":true}" }
+}
+
+pub fn inspect_evidence_json(
+    store: EvidenceStore,
+    evidence_id: str,
+    mode: str,
+    offset: u64,
+    limit: u64,
+    query: str,
+) -> (bool, str) {
+    if evidence_id == "list" || evidence_id.is_empty() {
+        let b = std.bytes.Bytes.with_capacity(512u64)
+        b.push_str("{\"retained\":[")
+        let i: u64 = 0u64
+        while i < store.entries.len() {
+            let e = store.entries[i]
+            if i > 0u64 { b.push_byte(44u8) }
+            b.push_str("{\"evidence_id\":")
+            b.push_str(std.json.encode<str>(e.id))
+            b.push_str(",\"tool\":")
+            b.push_str(std.json.encode<str>(e.tool))
+            b.push_str(",\"target\":")
+            b.push_str(std.json.encode<str>(e.target))
+            b.push_str(",\"total_bytes\":")
+            b.push_u64(e.total_bytes)
+            b.push_str(",\"total_lines\":")
+            b.push_u64(e.total_lines)
+            b.push_byte(125u8)
+            i = i + 1u64
+        }
+        b.push_str("],\"count\":")
+        b.push_u64(store.entries.len())
+        b.push_byte(125u8)
+        let s = try { b.to_str()? } catch { _ => "{\"retained\":[],\"count\":0}" }
+        return (true, s)
+    }
+
+    let ent = match find_evidence(store, evidence_id) {
+        .Some(e) => e
+        .None => return (false, "unknown evidence_id '${evidence_id}' (call inspect_view with evidence_id='list' to see retained records)")
+    }
+
+    let pb_vec = std.bytes.of_str(ent.payload)
+    let pb: [u8] = pb_vec
+    if mode == "bytes" {
+        let eff_lim = if limit == 0u64 { 8192u64 } else if limit > 65536u64 { 65536u64 } else { limit }
+        let start = if offset >= pb.len() { pb.len() } else { offset }
+        // Advance start past any UTF-8 continuation byte
+        while start < pb.len() && (pb[start] & 0xC0u8) == 0x80u8 {
+            start = start + 1u64
+        }
+        let rem = pb.len() - start
+        let take = if rem < eff_lim { rem } else { eff_lim }
+        let end = start + valid_utf8_prefix_len(pb[start..(start + take)], take)
+        let slice_str = if end > start {
+            try { std.text.from_utf8_slice(pb[start..end])? } catch { _ => "" }
+        } else { "" }
+        let has_more = end < pb.len()
+        let b = std.bytes.Bytes.with_capacity(slice_str.len() + 256u64)
+        b.push_str("{\"evidence_id\":")
+        b.push_str(std.json.encode<str>(ent.id))
+        b.push_str(",\"tool\":")
+        b.push_str(std.json.encode<str>(ent.tool))
+        b.push_str(",\"mode\":\"bytes\",\"offset\":")
+        b.push_u64(start)
+        b.push_str(",\"next_offset\":")
+        b.push_u64(end)
+        b.push_str(",\"total_bytes\":")
+        b.push_u64(ent.total_bytes)
+        b.push_str(",\"has_more\":")
+        b.push_str(if has_more { "true" } else { "false" })
+        b.push_str(",\"chunk\":")
+        b.push_str(std.json.encode<str>(slice_str))
+        b.push_byte(125u8)
+        let s = try { b.to_str()? } catch { _ => "{}" }
+        return (true, s)
+    }
+
+    if mode == "search" {
+        if query.is_empty() {
+            return (false, "mode='search' requires non-empty 'query'")
+        }
+        let eff_lim = if limit == 0u64 { 50u64 } else if limit > 500u64 { 500u64 } else { limit }
+        let ql = query.lower()
+        let b = std.bytes.Bytes.with_capacity(1024u64)
+        b.push_str("{\"evidence_id\":")
+        b.push_str(std.json.encode<str>(ent.id))
+        b.push_str(",\"mode\":\"search\",\"query\":")
+        b.push_str(std.json.encode<str>(query))
+        b.push_str(",\"matches\":[")
+        let line_no: u64 = 0u64
+        let matched: u64 = 0u64
+        let emitted: u64 = 0u64
+        let has_more = false
+        let pos: u64 = 0u64
+        while pos < pb.len() {
+            let nl = pos
+            while nl < pb.len() && pb[nl] != 10u8 { nl = nl + 1u64 }
+            let line = try { std.text.from_utf8_slice(pb[pos..nl])? } catch { _ => "" }
+            if line.lower().contains(ql) {
+                if matched >= offset {
+                    if emitted < eff_lim {
+                        if emitted > 0u64 { b.push_byte(44u8) }
+                        b.push_str("{\"line\":")
+                        b.push_u64(line_no + 1u64)
+                        b.push_str(",\"text\":")
+                        b.push_str(std.json.encode<str>(line))
+                        b.push_byte(125u8)
+                        emitted = emitted + 1u64
+                    } else {
+                        has_more = true
+                        break
+                    }
+                }
+                matched = matched + 1u64
+            }
+            line_no = line_no + 1u64
+            pos = if nl < pb.len() { nl + 1u64 } else { pb.len() }
+        }
+        b.push_str("],\"offset\":")
+        b.push_u64(offset)
+        b.push_str(",\"limit\":")
+        b.push_u64(eff_lim)
+        b.push_str(",\"has_more\":")
+        b.push_str(if has_more { "true" } else { "false" })
+        b.push_byte(125u8)
+        let s = try { b.to_str()? } catch { _ => "{}" }
+        return (true, s)
+    }
+
+    // Default mode == "lines"
+    let eff_lim = if limit == 0u64 { 120u64 } else if limit > 2000u64 { 2000u64 } else { limit }
+    let chunk = std.bytes.Bytes.with_capacity(2048u64)
+    let line_no: u64 = 0u64
+    let emitted: u64 = 0u64
+    let has_more = false
+    let pos: u64 = 0u64
+    while pos < pb.len() {
+        let nl = pos
+        while nl < pb.len() && pb[nl] != 10u8 { nl = nl + 1u64 }
+        if line_no >= offset {
+            if emitted < eff_lim {
+                if emitted > 0u64 { chunk.push_byte(10u8) }
+                let line = try { std.text.from_utf8_slice(pb[pos..nl])? } catch { _ => "" }
+                chunk.push_str(line)
+                emitted = emitted + 1u64
+            } else {
+                has_more = true
+                break
+            }
+        }
+        line_no = line_no + 1u64
+        pos = if nl < pb.len() { nl + 1u64 } else { pb.len() }
+    }
+    let chunk_s = try { chunk.to_str()? } catch { _ => "" }
+    let b = std.bytes.Bytes.with_capacity(chunk_s.len() + 256u64)
+    b.push_str("{\"evidence_id\":")
+    b.push_str(std.json.encode<str>(ent.id))
+    b.push_str(",\"tool\":")
+    b.push_str(std.json.encode<str>(ent.tool))
+    b.push_str(",\"mode\":\"lines\",\"offset\":")
+    b.push_u64(offset)
+    b.push_str(",\"returned_lines\":")
+    b.push_u64(emitted)
+    b.push_str(",\"total_lines\":")
+    b.push_u64(ent.total_lines)
+    b.push_str(",\"total_bytes\":")
+    b.push_u64(ent.total_bytes)
+    b.push_str(",\"has_more\":")
+    b.push_str(if has_more { "true" } else { "false" })
+    b.push_str(",\"chunk\":")
+    b.push_str(std.json.encode<str>(chunk_s))
+    b.push_byte(125u8)
+    let s = try { b.to_str()? } catch { _ => "{}" }
+    (true, s)
+}
+
+pub fn binary_limitations(bin: LoadedBinary) -> Vec<str> {
+    let lims: Vec<str> = []
+    let has_sym_func = false
+    let i: u64 = 0u64
+    while i < bin.funcs.len() {
+        if bin.funcs[i].from_sym {
+            has_sym_func = true
+            break
+        }
+        i = i + 1u64
+    }
+    let has_dwarf = bin.debug_info_size > 0u64 || bin.debug_line_size > 0u64
+    if !has_sym_func {
+        lims.push("Binary is stripped (no function symbols in .symtab); function boundaries/names recovered from dynamic symbols, .eh_frame, or prologue heuristics.")
+    }
+    if !has_dwarf {
+        lims.push("No DWARF debug sections present; source file/line mapping and debug struct layouts are unavailable unless supplied via overlay or PDB.")
+    }
+    lims
+}
+
+pub fn encode_str_array_json(items: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(std.json.encode<str>(items[i]))
+        i = i + 1u64
+    }
+    b.push_byte(93u8)
+    try { b.to_str()? } catch { _ => "[]" }
+}
+
+test "evidence budget fast path and retained paging" {
+    let st = new_evidence_store()
+    let small = "{\"ok\":true}"
+    let r1 = apply_agent_budget(mut st, "binary_info", "test", small, "auto", 32768u64)
+    assert r1 == small
+    assert st.entries.len() == 0u64
+
+    let r2 = apply_agent_budget(mut st, "decompile_function", "big_fn", "line1\nline2\nline3\nline4\nline5", "summary", 32768u64)
+    assert r2.contains("\"truncated\":true")
+    assert r2.contains("\"evidence_id\":\"ev_1\"")
+    assert st.entries.len() == 1u64
+
+    let (ok_l, page) = inspect_evidence_json(st, "ev_1", "lines", 1u64, 2u64, "")
+    assert ok_l
+    assert page.contains("line2\\nline3")
+    assert page.contains("\"has_more\":true")
+
+    let (ok_s, srch) = inspect_evidence_json(st, "ev_1", "search", 0u64, 10u64, "line4")
+    assert ok_s
+    assert srch.contains("\"line\":4")
+}

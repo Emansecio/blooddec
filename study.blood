@@ -1,0 +1,845 @@
+namespace blooddec
+
+// ============================================================================
+// Wave 1: Host Doctor & One-Command Client Setup
+// ============================================================================
+
+pub fn self_binary_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.arg0_bytes() {
+        .Some(raw) => {
+            if raw.len() == 0u64 { return "blooddec" }
+            try { raw.to_str()? } catch { _ => "blooddec" }
+        }
+        .None => "blooddec"
+    }
+}
+
+pub fn check_tool_path(tool: str) -> str needs { BdNative } {
+    let buf = Vec.filled<u8>(1024u64, 0u8)
+    let out_len: u64 = 0u64
+    let rc = BdNative.check_tool(std.bytes.of_str(tool), mut buf, mut out_len)
+    if rc == 0i32 && out_len > 0u64 && out_len <= buf.len() {
+        let bv: [u8] = buf
+        try { std.text.from_utf8_slice(bv[0u64..out_len])? } catch { _ => "" }
+    } else {
+        ""
+    }
+}
+
+fn client_config_path(home: str, client: str) -> str {
+    if client == "claude" { "${home}/.claude.json" }
+    else if client == "cursor" { "${home}/.cursor/mcp.json" }
+    else if client == "codex" { "${home}/.codex/config.toml" }
+    else if client == "antigravity" { "${home}/.gemini/antigravity/mcp_config.json" }
+    else { "" }
+}
+
+fn file_exists_str(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try {
+        let _ = std.sys.Fs.read_text(path)?
+        true
+    } catch { _ => false }
+}
+
+fn file_contains_blooddec(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try {
+        let s = std.sys.Fs.read_text(path)?
+        s.contains("\"blooddec\"") || s.contains("[mcp_servers.blooddec]")
+    } catch { _ => false }
+}
+
+pub fn run_doctor_json(self_path: str) -> str needs { std.sys.Env, std.sys.Fs, BdNative } {
+    let home = std.sys.Env.var("HOME").unwrap_or("")
+    let clang_p = check_tool_path("clang")
+    let gcc_p = check_tool_path("gcc")
+    let gdb_p = check_tool_path("gdb")
+    let blood_p = check_tool_path("blood")
+    let cc_ready = !clang_p.is_empty() || !gcc_p.is_empty()
+
+    let clients = ["claude", "cursor", "codex", "antigravity"]
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{\"ok\":true,\"version\":")
+    b.push_str(std.json.encode<str>(BLOODDEC_VERSION))
+    b.push_str(",\"binary_path\":")
+    b.push_str(std.json.encode<str>(self_path))
+    b.push_str(",\"tools\":{\"clang\":")
+    b.push_str(std.json.encode<str>(clang_p))
+    b.push_str(",\"gcc\":")
+    b.push_str(std.json.encode<str>(gcc_p))
+    b.push_str(",\"gdb\":")
+    b.push_str(std.json.encode<str>(gdb_p))
+    b.push_str(",\"blood\":")
+    b.push_str(std.json.encode<str>(blood_p))
+    b.push_str("},\"capabilities\":{\"decompile_native\":true,\"mcp_stdio\":true,\"mcp_http\":true,\"container_zip_ar\":true,\"verify_reconstruction\":")
+    b.push_str(if cc_ready { "true" } else { "false" })
+    b.push_str(",\"dynamic_ptrace\":true},\"clients\":[")
+
+    let ci: u64 = 0u64
+    while ci < clients.len() {
+        let cname = clients[ci]
+        let cpath = client_config_path(home, cname)
+        let exists = file_exists_str(cpath)
+        let reg = if exists { file_contains_blooddec(cpath) } else { false }
+        if ci > 0u64 { b.push_byte(44u8) }
+        b.push_str("{\"client\":")
+        b.push_str(std.json.encode<str>(cname))
+        b.push_str(",\"config_path\":")
+        b.push_str(std.json.encode<str>(cpath))
+        b.push_str(",\"config_exists\":")
+        b.push_str(if exists { "true" } else { "false" })
+        b.push_str(",\"blooddec_registered\":")
+        b.push_str(if reg { "true" } else { "false" })
+        b.push_byte(125u8)
+        ci = ci + 1u64
+    }
+    b.push_str("]}")
+    try { b.to_str()? } catch { _ => "{\"ok\":false}" }
+}
+
+fn build_mcp_entry_json(self_path: str, target_bin: str, overlay_path: str) -> str {
+    let args_b = std.bytes.Bytes.with_capacity(256u64)
+    args_b.push_str("[\"mcp\",")
+    let tgt = if target_bin.is_empty() { "/path/to/target.bin" } else { target_bin }
+    args_b.push_str(std.json.encode<str>(tgt))
+    if !overlay_path.is_empty() {
+        args_b.push_str(",\"--overlay\",")
+        args_b.push_str(std.json.encode<str>(overlay_path))
+    }
+    args_b.push_byte(93u8)
+    let args_s = try { args_b.to_str()? } catch { _ => "[\"mcp\",\"/path/to/target.bin\"]" }
+    "{\"command\":${std.json.encode<str>(self_path)},\"args\":${args_s}}"
+}
+
+fn upsert_json_mcp_config(existing: str, entry_json: str) -> str {
+    let trimmed = existing.trim()
+    if trimmed.is_empty() || trimmed == "{}" {
+        return "{\n  \"mcpServers\": {\n    \"blooddec\": ${entry_json}\n  }\n}\n"
+    }
+    if trimmed.contains("\"blooddec\"") {
+        return existing.clone()
+    }
+    let eb_vec = std.bytes.of_str(existing)
+    let eb: [u8] = eb_vec
+    match find_str_opt(existing, "\"mcpServers\"") {
+        .Some(pos) => {
+            let p = pos + 12u64
+            while p < eb.len() && eb[p] != 123u8 { p = p + 1u64 }
+            if p < eb.len() {
+                let prefix = try { std.text.from_utf8_slice(eb[0u64..(p + 1u64)])? } catch { _ => "" }
+                let suffix = try { std.text.from_utf8_slice(eb[(p + 1u64)..eb.len()])? } catch { _ => "" }
+                let st = suffix.trim_start()
+                let comma = if st.starts_with("}") { "" } else { "," }
+                return "${prefix}\n    \"blooddec\": ${entry_json}${comma}${suffix}"
+            }
+            existing.clone()
+        }
+        .None => {
+            let last_brace = eb.len()
+            let i = eb.len()
+            while i > 0u64 {
+                i = i - 1u64
+                if eb[i] == 125u8 {
+                    last_brace = i
+                    break
+                }
+            }
+            if last_brace < eb.len() {
+                let prefix = try { std.text.from_utf8_slice(eb[0u64..last_brace])? } catch { _ => "" }
+                let pt = prefix.trim_end()
+                let comma = if pt.ends_with("{") { "" } else { "," }
+                return "${pt}${comma}\n  \"mcpServers\": {\n    \"blooddec\": ${entry_json}\n  }\n}\n"
+            }
+            "{\n  \"mcpServers\": {\n    \"blooddec\": ${entry_json}\n  }\n}\n"
+        }
+    }
+}
+
+fn upsert_toml_mcp_config(existing: str, self_path: str, target_bin: str, overlay_path: str) -> str {
+    if existing.contains("[mcp_servers.blooddec]") {
+        return existing.clone()
+    }
+    let tgt = if target_bin.is_empty() { "/path/to/target.bin" } else { target_bin }
+    let ov_part = if overlay_path.is_empty() { "" } else { ", \"--overlay\", ${std.json.encode<str>(overlay_path)}" }
+    let block = "\n[mcp_servers.blooddec]\ncommand = ${std.json.encode<str>(self_path)}\nargs = [\"mcp\", ${std.json.encode<str>(tgt)}${ov_part}]\n"
+    "${existing}${block}"
+}
+
+pub fn run_setup_json(
+    self_path: str,
+    client: str,
+    target_bin: str,
+    overlay_path: str,
+    dry_run: bool,
+) -> (bool, str) needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME").unwrap_or("")
+    if home.is_empty() {
+        return (false, "HOME environment variable is not set")
+    }
+    let targets: Vec<str> = []
+    if client == "all" || client.is_empty() {
+        targets.push("claude")
+        targets.push("cursor")
+        targets.push("codex")
+        targets.push("antigravity")
+    } else if client == "claude" || client == "cursor" || client == "codex" || client == "antigravity" {
+        targets.push(client.clone())
+    } else {
+        return (false, "unknown client '${client}' (expected claude, cursor, codex, antigravity, or all)")
+    }
+
+    let entry_json = build_mcp_entry_json(self_path, target_bin, overlay_path)
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{\"ok\":true,\"dry_run\":")
+    b.push_str(if dry_run { "true" } else { "false" })
+    b.push_str(",\"actions\":[")
+
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let cname = targets[i]
+        let cpath = client_config_path(home, cname)
+        let existed = file_exists_str(cpath)
+        let existing = if existed {
+            try { std.sys.Fs.read_text(cpath)? } catch { _ => "" }
+        } else { "" }
+        let already = existing.contains("\"blooddec\"") || existing.contains("[mcp_servers.blooddec]")
+        let status = if already { "already_registered" } else if dry_run { "planned" } else { "updated" }
+        let backup_path = if existed && !already && !dry_run { "${cpath}.bak" } else { "" }
+        let write_err = ""
+
+        if !already && !dry_run {
+            let updated = if cname == "codex" {
+                upsert_toml_mcp_config(existing, self_path, target_bin, overlay_path)
+            } else {
+                upsert_json_mcp_config(existing, entry_json)
+            }
+            if existed {
+                let _ = try { std.sys.Fs.write(backup_path, std.bytes.of_str(existing))? } catch { _ => {} }
+            }
+            let wok = try {
+                std.sys.Fs.write(cpath, std.bytes.of_str(updated))?
+                true
+            } catch { _ => false }
+            if !wok {
+                status = "skipped_missing_dir"
+                write_err = "parent directory does not exist; create it or run setup for an installed client"
+            }
+        }
+
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str("{\"client\":")
+        b.push_str(std.json.encode<str>(cname))
+        b.push_str(",\"config_path\":")
+        b.push_str(std.json.encode<str>(cpath))
+        b.push_str(",\"status\":")
+        b.push_str(std.json.encode<str>(status))
+        b.push_str(",\"backup_path\":")
+        b.push_str(std.json.encode<str>(backup_path))
+        if !write_err.is_empty() {
+            b.push_str(",\"note\":")
+            b.push_str(std.json.encode<str>(write_err))
+        }
+        b.push_byte(125u8)
+        i = i + 1u64
+    }
+    b.push_str("]}")
+    let s = try { b.to_str()? } catch { _ => "{\"ok\":false}" }
+    (true, s)
+}
+
+// ============================================================================
+// Wave 2A: Shortest Call Path (BFS on native callgraph xrefs)
+// ============================================================================
+
+fn find_func_idx_by_addr(funcs: [FuncInfo], addr: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = funcs.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let fa = funcs[mid].addr
+        if fa == addr { return .Some(mid) }
+        if fa < addr { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+pub fn find_call_path_json(
+    bin: LoadedBinary,
+    overlay: OverlayStore,
+    from_target: str,
+    to_target: str,
+    max_depth: u64,
+) -> (bool, str) needs { BdNative } {
+    let (from_addr, _) = match resolve_target(bin, overlay, from_target) {
+        .Some(v) => v
+        .None => return (false, "source target not found: ${from_target}")
+    }
+    let (to_addr, _) = match resolve_target(bin, overlay, to_target) {
+        .Some(v) => v
+        .None => return (false, "destination target not found: ${to_target}")
+    }
+    let n_funcs = bin.funcs.len()
+    if n_funcs == 0u64 {
+        return (false, "binary has no discovered functions")
+    }
+    let start_idx = match find_func_idx_by_addr(bin.funcs, from_addr) {
+        .Some(idx) => idx
+        .None => return (false, "source address ${hex_u64(from_addr)} is not a function entry")
+    }
+    let goal_idx = match find_func_idx_by_addr(bin.funcs, to_addr) {
+        .Some(idx) => idx
+        .None => return (false, "destination address ${hex_u64(to_addr)} is not a function entry")
+    }
+    let eff_depth = if max_depth == 0u64 { 16u64 } else if max_depth > 64u64 { 64u64 } else { max_depth }
+
+    // Trivial case: from == to
+    if start_idx == goal_idx {
+        let nm = lookup_func_name(bin, overlay, from_addr)
+        let s = "{\"found\":true,\"hops\":0,\"from\":{\"name\":${std.json.encode<str>(nm)},\"addr\":\"${hex_u64(from_addr)}\"},\"to\":{\"name\":${std.json.encode<str>(nm)},\"addr\":\"${hex_u64(to_addr)}\"},\"path\":[{\"name\":${std.json.encode<str>(nm)},\"addr\":\"${hex_u64(from_addr)}\",\"call_site\":null}],\"visited_nodes\":1,\"limitations\":[\"Indirect calls via function pointers/vtables are not traversed statically.\"]}"
+        return (true, s)
+    }
+
+    // Build CSR adjacency list from native callgraph xrefs
+    let (xrefs, n_xrefs) = collect_callgraph_raw(bin, 65536u64)
+    let edge_from: Vec<u64> = []
+    let edge_to: Vec<u64> = []
+    let edge_site: Vec<u64> = []
+    let deg = Vec.filled<u64>(n_funcs, 0u64)
+
+    let xi: u64 = 0u64
+    while xi < n_xrefs {
+        let xr = xrefs[xi]
+        let caller_addr = containing_func_addr(bin, xr.from_vaddr)
+        match find_func_idx_by_addr(bin.funcs, caller_addr) {
+            .Some(u) => {
+                match find_func_idx_by_addr(bin.funcs, xr.to_vaddr) {
+                    .Some(v) => {
+                        if u != v {
+                            edge_from.push(u)
+                            edge_to.push(v)
+                            edge_site.push(xr.from_vaddr)
+                            deg[u] = deg[u] + 1u64
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        xi = xi + 1u64
+    }
+
+    // CSR offsets
+    let offsets = Vec.filled<u64>(n_funcs + 1u64, 0u64)
+    let fi: u64 = 0u64
+    while fi < n_funcs {
+        offsets[fi + 1u64] = offsets[fi] + deg[fi]
+        fi = fi + 1u64
+    }
+    let total_edges = offsets[n_funcs]
+    let csr_to = Vec.filled<u64>(total_edges, 0u64)
+    let csr_site = Vec.filled<u64>(total_edges, 0u64)
+    let cursor = Vec.filled<u64>(n_funcs, 0u64)
+    let ei: u64 = 0u64
+    while ei < edge_from.len() {
+        let u = edge_from[ei]
+        let pos = offsets[u] + cursor[u]
+        csr_to[pos] = edge_to[ei]
+        csr_site[pos] = edge_site[ei]
+        cursor[u] = cursor[u] + 1u64
+        ei = ei + 1u64
+    }
+
+    // BFS
+    let UNVISITED: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let parent = Vec.filled<u64>(n_funcs, UNVISITED)
+    let parent_site = Vec.filled<u64>(n_funcs, 0u64)
+    let depth = Vec.filled<u64>(n_funcs, 0u64)
+    let queue: Vec<u64> = []
+    parent[start_idx] = start_idx
+    queue.push(start_idx)
+
+    let qh: u64 = 0u64
+    let found = false
+    while qh < queue.len() {
+        let u = queue[qh]
+        qh = qh + 1u64
+        if u == goal_idx {
+            found = true
+            break
+        }
+        let d = depth[u]
+        if d >= eff_depth { continue }
+        let e_start = offsets[u]
+        let e_end = offsets[u + 1u64]
+        let k = e_start
+        while k < e_end {
+            let v = csr_to[k]
+            if parent[v] == UNVISITED {
+                parent[v] = u
+                parent_site[v] = csr_site[k]
+                depth[v] = d + 1u64
+                if v == goal_idx {
+                    found = true
+                    break
+                }
+                queue.push(v)
+            }
+            k = k + 1u64
+        }
+        if found { break }
+    }
+
+    let from_nm = lookup_func_name(bin, overlay, from_addr)
+    let to_nm = lookup_func_name(bin, overlay, to_addr)
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("{\"found\":")
+    b.push_str(if found { "true" } else { "false" })
+    b.push_str(",\"from\":{\"name\":")
+    b.push_str(std.json.encode<str>(from_nm))
+    b.push_str(",\"addr\":\"")
+    b.push_str(hex_u64(from_addr))
+    b.push_str("\"},\"to\":{\"name\":")
+    b.push_str(std.json.encode<str>(to_nm))
+    b.push_str(",\"addr\":\"")
+    b.push_str(hex_u64(to_addr))
+    b.push_str("\"},\"visited_nodes\":")
+    b.push_u64(queue.len())
+    b.push_str(",\"max_depth\":")
+    b.push_u64(eff_depth)
+
+    if found {
+        // Reconstruct path backwards
+        let rev_nodes: Vec<u64> = []
+        let rev_sites: Vec<u64> = []
+        let cur = goal_idx
+        while cur != start_idx {
+            rev_nodes.push(cur)
+            rev_sites.push(parent_site[cur])
+            cur = parent[cur]
+        }
+        rev_nodes.push(start_idx)
+        rev_sites.push(0u64)
+
+        let hops = rev_nodes.len() - 1u64
+        b.push_str(",\"hops\":")
+        b.push_u64(hops)
+        b.push_str(",\"path\":[")
+        let pi = rev_nodes.len()
+        let first = true
+        while pi > 0u64 {
+            pi = pi - 1u64
+            let fidx = rev_nodes[pi]
+            let faddr = bin.funcs[fidx].addr
+            let fnm = lookup_func_name(bin, overlay, faddr)
+            if !first { b.push_byte(44u8) }
+            first = false
+            b.push_str("{\"name\":")
+            b.push_str(std.json.encode<str>(fnm))
+            b.push_str(",\"addr\":\"")
+            b.push_str(hex_u64(faddr))
+            b.push_str("\",\"call_site\":")
+            if rev_sites[pi] != 0u64 {
+                b.push_str("\"")
+                b.push_str(hex_u64(rev_sites[pi]))
+                b.push_str("\"")
+            } else {
+                b.push_str("null")
+            }
+            b.push_byte(125u8)
+        }
+        b.push_byte(93u8)
+    } else {
+        b.push_str(",\"hops\":null,\"path\":[]")
+    }
+    b.push_str(",\"limitations\":[\"Static direct callgraph BFS only; indirect calls via function pointers/vtables and tail-call chains through external PLT stubs are not traversed.\"]}")
+    let s = try { b.to_str()? } catch { _ => "{\"found\":false}" }
+    (true, s)
+}
+
+// ============================================================================
+// Wave 2B: Structural Function Matching (works across stripped binaries!)
+// ============================================================================
+
+struct FuncFeat {
+    addr: u64
+    name: str
+    code_bytes: u32
+    n_insts: u32
+    n_bbs: u32
+    ops_live: u32
+    n_params: u32
+    n_callees: u32
+    n_switches: u32
+    has_ret: u8
+    code_hash: u64
+}
+
+fn fnv1a_bytes(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let rot = (h << 7u64) | (h >> 57u64)
+        let mixed = b[i].to_u64() * 0x9E3779B97F4A7Cu64
+        h = rot ^ mixed ^ (i & 0xFFFFu64)
+        i = i + 1u64
+    }
+    h
+}
+
+fn extract_func_feats(
+    ctx_h: u64,
+    bin: LoadedBinary,
+    ov: OverlayStore,
+    max_funcs: u64,
+) -> Vec<FuncFeat> needs { BdNative } {
+    let feats: Vec<FuncFeat> = []
+    let n = if bin.funcs.len() < max_funcs { bin.funcs.len() } else { max_funcs }
+    let bv: [u8] = bin.bytes
+    let i: u64 = 0u64
+    while i < n {
+        let f = bin.funcs[i]
+        let max_end = if f.size > 0u64 { f.addr + f.size } else { f.addr + 4096u64 }
+        let (_ok, _txt, st) = run_engine(ctx_h, bin, ov, f.addr, max_end, MODE_IR_OPT)
+        let h: u64 = 0u64
+        match vaddr_to_file_off(bin, f.addr) {
+            .Some((off, avail)) => {
+                let clen = if st.code_bytes > 0u32 && st.code_bytes.to_u64() <= avail {
+                    st.code_bytes.to_u64()
+                } else if f.size > 0u64 && f.size <= avail {
+                    f.size
+                } else { 0u64 }
+                if clen > 0u64 && off <= bv.len() && clen <= bv.len() - off {
+                    h = fnv1a_bytes(bv[off..(off + clen)])
+                }
+            }
+            .None => {}
+        }
+        feats.push(FuncFeat {
+            addr: f.addr,
+            name: lookup_func_name(bin, ov, f.addr),
+            code_bytes: st.code_bytes,
+            n_insts: st.n_insts,
+            n_bbs: st.n_bbs,
+            ops_live: st.ops_live,
+            n_params: st.n_params,
+            n_callees: st.n_callees,
+            n_switches: st.n_switches,
+            has_ret: st.has_ret,
+            code_hash: h,
+        })
+        i = i + 1u64
+    }
+    move feats
+}
+
+fn u32_sim_weight(a: u32, b: u32, weight: u64) -> u64 {
+    if a == b { return weight }
+    let mx = if a > b { a } else { b }
+    if mx == 0u32 { return weight }
+    let diff = if a > b { a - b } else { b - a }
+    let rem = mx - diff
+    (rem.to_u64() * weight) / mx.to_u64()
+}
+
+fn score_feat_pair(a: FuncFeat, b: FuncFeat) -> (u64, str) {
+    if a.code_hash != 0u64 && a.code_hash == b.code_hash && a.code_bytes == b.code_bytes {
+        return (100u64, "exact_bytes")
+    }
+    let sc: u64 = 0u64
+    sc = sc + u32_sim_weight(a.n_insts, b.n_insts, 22u64)
+    sc = sc + u32_sim_weight(a.n_bbs, b.n_bbs, 18u64)
+    sc = sc + u32_sim_weight(a.ops_live, b.ops_live, 20u64)
+    sc = sc + u32_sim_weight(a.code_bytes, b.code_bytes, 15u64)
+    sc = sc + u32_sim_weight(a.n_params, b.n_params, 10u64)
+    sc = sc + u32_sim_weight(a.n_callees, b.n_callees, 8u64)
+    sc = sc + u32_sim_weight(a.n_switches, b.n_switches, 4u64)
+    if a.has_ret == b.has_ret { sc = sc + 3u64 }
+    let reason = if !a.name.starts_with("sub_") && !b.name.starts_with("sub_") && a.name == b.name {
+        if sc < 98u64 { sc = 98u64 }
+        "symbol_and_structure"
+    } else {
+        "structural_ir_cfg"
+    }
+    (sc, reason)
+}
+
+pub fn match_functions_json(
+    ctx_h: u64,
+    bin_a: LoadedBinary,
+    ov_a: OverlayStore,
+    bin_b: LoadedBinary,
+    ov_b: OverlayStore,
+    min_score_pct: u64,
+    limit: u64,
+) -> str needs { BdNative } {
+    let eff_min = if min_score_pct == 0u64 { 70u64 } else if min_score_pct > 100u64 { 100u64 } else { min_score_pct }
+    let eff_lim = if limit == 0u64 { 200u64 } else if limit > 2000u64 { 2000u64 } else { limit }
+    let cap_funcs: u64 = 512u64
+    let fa = extract_func_feats(ctx_h, bin_a, ov_a, cap_funcs)
+    let fb = extract_func_feats(ctx_h, bin_b, ov_b, cap_funcs)
+
+    let used_a = Vec.filled<u8>(fa.len(), 0u8)
+    let used_b = Vec.filled<u8>(fb.len(), 0u8)
+    let match_a: Vec<u64> = []
+    let match_b: Vec<u64> = []
+    let match_sc: Vec<u64> = []
+    let match_rsn: Vec<str> = []
+
+    // Pass 1: Claim exact byte-hash and exact symbol matches first so fuzzy matches never steal them
+    let ai1: u64 = 0u64
+    while ai1 < fa.len() {
+        let bi1: u64 = 0u64
+        while bi1 < fb.len() {
+            if used_b[bi1] == 0u8 {
+                let (sc, rsn) = score_feat_pair(fa[ai1], fb[bi1])
+                if sc >= 98u64 && sc >= eff_min {
+                    used_a[ai1] = 1u8
+                    used_b[bi1] = 1u8
+                    match_a.push(ai1)
+                    match_b.push(bi1)
+                    match_sc.push(sc)
+                    match_rsn.push(rsn)
+                    break
+                }
+            }
+            bi1 = bi1 + 1u64
+        }
+        ai1 = ai1 + 1u64
+    }
+
+    // Pass 2: Structural matching for remaining unmatched functions
+    let ai2: u64 = 0u64
+    while ai2 < fa.len() {
+        if used_a[ai2] == 0u8 {
+            let best_j: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let best_sc: u64 = 0u64
+            let best_reason = ""
+            let bi2: u64 = 0u64
+            while bi2 < fb.len() {
+                if used_b[bi2] == 0u8 {
+                    let (sc, rsn) = score_feat_pair(fa[ai2], fb[bi2])
+                    if sc > best_sc {
+                        best_sc = sc
+                        best_j = bi2
+                        best_reason = rsn
+                    }
+                }
+                bi2 = bi2 + 1u64
+            }
+            if best_j != 0xFFFFFFFFFFFFFFFFu64 && best_sc >= eff_min {
+                used_a[ai2] = 1u8
+                used_b[best_j] = 1u8
+                match_a.push(ai2)
+                match_b.push(best_j)
+                match_sc.push(best_sc)
+                match_rsn.push(best_reason)
+            }
+        }
+        ai2 = ai2 + 1u64
+    }
+
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("{\"left_binary\":")
+    b.push_str(std.json.encode<str>(bin_a.path))
+    b.push_str(",\"right_binary\":")
+    b.push_str(std.json.encode<str>(bin_b.path))
+    b.push_str(",\"min_score\":")
+    b.push_u64(eff_min)
+    b.push_str(",\"matches\":[")
+
+    let matched_count = match_a.len()
+    let mi: u64 = 0u64
+    while mi < matched_count && mi < eff_lim {
+        if mi > 0u64 { b.push_byte(44u8) }
+        let a = fa[match_a[mi]]
+        let rb = fb[match_b[mi]]
+        b.push_str("{\"left\":{\"name\":")
+        b.push_str(std.json.encode<str>(a.name))
+        b.push_str(",\"addr\":\"")
+        b.push_str(hex_u64(a.addr))
+        b.push_str("\",\"insts\":")
+        b.push_u64(a.n_insts.to_u64())
+        b.push_str(",\"bbs\":")
+        b.push_u64(a.n_bbs.to_u64())
+        b.push_str("},\"right\":{\"name\":")
+        b.push_str(std.json.encode<str>(rb.name))
+        b.push_str(",\"addr\":\"")
+        b.push_str(hex_u64(rb.addr))
+        b.push_str("\",\"insts\":")
+        b.push_u64(rb.n_insts.to_u64())
+        b.push_str(",\"bbs\":")
+        b.push_u64(rb.n_bbs.to_u64())
+        b.push_str("},\"score\":")
+        b.push_u64(match_sc[mi])
+        b.push_str(",\"reason\":")
+        b.push_str(std.json.encode<str>(match_rsn[mi]))
+        b.push_byte(125u8)
+        mi = mi + 1u64
+    }
+
+    let unmatched_left = fa.len() - matched_count
+    let unmatched_right: u64 = 0u64
+    let rj: u64 = 0u64
+    while rj < used_b.len() {
+        if used_b[rj] == 0u8 { unmatched_right = unmatched_right + 1u64 }
+        rj = rj + 1u64
+    }
+
+    b.push_str("],\"matched_count\":")
+    b.push_u64(matched_count)
+    b.push_str(",\"unmatched_left\":")
+    b.push_u64(unmatched_left)
+    b.push_str(",\"unmatched_right\":")
+    b.push_u64(unmatched_right)
+    b.push_str(",\"left_analyzed\":")
+    b.push_u64(fa.len())
+    b.push_str(",\"right_analyzed\":")
+    b.push_u64(fb.len())
+    b.push_str(",\"limitations\":[\"Greedy 1:1 structural matching over up to 512 functions per binary (exact byte hash + CFG/IR/signature fingerprint); tiny stub functions (<4 insts) may tie.\"]}")
+    try { b.to_str()? } catch { _ => "{\"matches\":[]}" }
+}
+
+// ============================================================================
+// Wave 2C: Static Container Inspector & Extractor (ZIP/APK/JAR/IPA/ar)
+// ============================================================================
+
+pub fn inspect_container_file_json(path: str, extract_member: str, out_path: str) -> (bool, str) needs { std.sys.Fs, BdNative } {
+    let data = try { std.sys.Fs.read(path)? } catch { _ => {
+        return (false, "failed to read container file: ${path}")
+    }}
+    let cap: u64 = 65536u64
+    let out_buf = Vec.filled<u8>(cap, 0u8)
+    let out_len: u64 = 0u64
+    let rc = BdNative.inspect_container(data, std.bytes.of_str(extract_member), std.bytes.of_str(out_path), mut out_buf, mut out_len)
+    if rc == -2i32 && out_len > cap && out_len <= 16777216u64 {
+        let big = Vec.filled<u8>(out_len + 64u64, 0u8)
+        let out_len2: u64 = 0u64
+        let rc2 = BdNative.inspect_container(data, std.bytes.of_str(extract_member), std.bytes.of_str(out_path), mut big, mut out_len2)
+        if rc2 == 0i32 && out_len2 <= big.len() {
+            let bv: [u8] = big
+            let s = try { std.text.from_utf8_slice(bv[0u64..out_len2])? } catch { _ => "{}" }
+            return (true, s)
+        }
+        return (false, "container inspection buffer error")
+    }
+    if rc != 0i32 || out_len > out_buf.len() {
+        return (false, "container inspection failed")
+    }
+    let bv: [u8] = out_buf
+    let s = try { std.text.from_utf8_slice(bv[0u64..out_len])? } catch { _ => "{}" }
+    (true, s)
+}
+
+// ============================================================================
+// Wave 2D: Reconstruction Verifier (compile & run C + harness with timeout)
+// ============================================================================
+
+pub fn verify_reconstruction_json(c_file: str, harness_file: str, timeout_ms: u32) -> (bool, str) needs { BdNative } {
+    if c_file.is_empty() {
+        return (false, "c_file is required")
+    }
+    let out_buf = Vec.filled<u8>(32768u64, 0u8)
+    let out_len: u64 = 0u64
+    let rc = BdNative.verify_c(std.bytes.of_str(c_file), std.bytes.of_str(harness_file), timeout_ms, mut out_buf, mut out_len)
+    if rc != 0i32 || out_len > out_buf.len() {
+        return (false, "verify_c native call failed")
+    }
+    let bv: [u8] = out_buf
+    let s = try { std.text.from_utf8_slice(bv[0u64..out_len])? } catch { _ => "{}" }
+    (true, s)
+}
+
+// ============================================================================
+// Wave 3: Read-Only Dynamic Trace (Linux ptrace breakpoint + regs + memory)
+// ============================================================================
+
+fn is_elf_pie_binary(bin: LoadedBinary) -> bool {
+    if bin.bytes.len() >= 18u64 && bin.bytes[0u64] == 0x7Fu8 && bin.bytes[1u64] == 69u8 && bin.bytes[2u64] == 76u8 && bin.bytes[3u64] == 70u8 {
+        // ELF e_type at offset 16 (little endian): ET_DYN == 3
+        let etype = bin.bytes[16u64].to_u16() | (bin.bytes[17u64].to_u16() << 8u16)
+        return etype == 3u16
+    }
+    false
+}
+
+pub fn trace_binary_json(
+    bin: LoadedBinary,
+    overlay: OverlayStore,
+    bp_spec: str,
+    args_spec: str,
+    read_mem_addr: u64,
+    read_mem_len: u32,
+    max_hits: u32,
+    timeout_ms: u32,
+) -> (bool, str) needs { BdNative } {
+    if bp_spec.trim().is_empty() {
+        return (false, "at least one breakpoint target (symbol or hex vaddr) is required")
+    }
+    // Parse comma-separated breakpoints
+    let bps: Vec<u64> = []
+    let sb_vec = std.bytes.of_str(bp_spec)
+    let sb: [u8] = sb_vec
+    let pos: u64 = 0u64
+    while pos < sb.len() && bps.len() < 16u64 {
+        let end = pos
+        while end < sb.len() && sb[end] != 44u8 { end = end + 1u64 }
+        let tok = try { std.text.from_utf8_slice(sb[pos..end])? } catch { _ => "" }
+        let tt = tok.trim()
+        if !tt.is_empty() {
+            match resolve_target(bin, overlay, tt) {
+                .Some((addr, _)) => bps.push(addr)
+                .None => match parse_addr_u64(tt) {
+                    .Some(addr) => bps.push(addr)
+                    .None => return (false, "breakpoint target not found: ${tt}")
+                }
+            }
+        }
+        pos = if end < sb.len() { end + 1u64 } else { sb.len() }
+    }
+    if bps.is_empty() {
+        return (false, "no valid breakpoints parsed")
+    }
+
+    // Encode space-separated extra args as NUL-separated bytes for C execv
+    let args_nul = std.bytes.Bytes.with_capacity(args_spec.len() + 2u64)
+    if !args_spec.trim().is_empty() {
+        let ab_vec = std.bytes.of_str(args_spec)
+        let ab: [u8] = ab_vec
+        let ap: u64 = 0u64
+        while ap < ab.len() {
+            while ap < ab.len() && ab[ap] == 32u8 { ap = ap + 1u64 }
+            let ae = ap
+            while ae < ab.len() && ab[ae] != 32u8 { ae = ae + 1u64 }
+            if ae > ap {
+                let tok = try { std.text.from_utf8_slice(ab[ap..ae])? } catch { _ => "" }
+                args_nul.push_str(tok)
+                args_nul.push_byte(0u8)
+            }
+            ap = ae
+        }
+    }
+
+    let is_pie: u32 = if is_elf_pie_binary(bin) { 1u32 } else { 0u32 }
+    let out_buf = Vec.filled<u8>(65536u64, 0u8)
+    let out_len: u64 = 0u64
+    let rc = BdNative.trace_run(
+        std.bytes.of_str(bin.path),
+        args_nul.view_of(),
+        bps,
+        is_pie,
+        read_mem_addr,
+        read_mem_len,
+        max_hits,
+        timeout_ms,
+        mut out_buf,
+        mut out_len,
+    )
+    if rc != 0i32 || out_len > out_buf.len() {
+        return (false, "ptrace execution failed")
+    }
+    let bv: [u8] = out_buf
+    let s = try { std.text.from_utf8_slice(bv[0u64..out_len])? } catch { _ => "{}" }
+    (true, s)
+}

@@ -1120,6 +1120,40 @@ int32_t bd_api_parse_pdb(
     uint64_t *out_len
 );
 
+// Wave 7 (REA-parity+): Host tool check, container inspector/extractor, C verifier, read-only ptrace snapshotter
+int32_t bd_api_check_tool(
+    const uint8_t *name, size_t name_len,
+    uint8_t *out_buf, size_t out_cap,
+    uint64_t *out_len
+);
+
+int32_t bd_api_inspect_container(
+    const uint8_t *data, size_t len,
+    const uint8_t *extract_member, size_t extract_len,
+    const uint8_t *out_path, size_t out_path_len,
+    uint8_t *out_buf, size_t out_cap,
+    uint64_t *out_len
+);
+
+int32_t bd_api_verify_c(
+    const uint8_t *c_file, size_t c_file_len,
+    const uint8_t *harness_file, size_t harness_file_len,
+    uint32_t timeout_ms,
+    uint8_t *out_buf, size_t out_cap,
+    uint64_t *out_len
+);
+
+int32_t bd_api_trace_run(
+    const uint8_t *bin_path, size_t bin_path_len,
+    const uint8_t *args_nul, size_t args_nul_len,
+    const uint64_t *bp_vaddrs, size_t n_bps,
+    uint32_t is_pie,
+    uint64_t read_mem_addr, uint32_t read_mem_len,
+    uint32_t max_hits, uint32_t timeout_ms,
+    uint8_t *out_buf, size_t out_cap,
+    uint64_t *out_len
+);
+
 #ifdef __cplusplus
 }
 #endif

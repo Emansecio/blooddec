@@ -29,6 +29,13 @@ Usage:
   blooddec batch <bin> [--jobs N] [--out DIR] [--json]
   blooddec annotate <bin> --overlay PATH [--addr 0xADDR] [--name N] [--comment C] [--sig S] [--struct NAME --fields SPEC [--size N]] [--undo]
   blooddec patch <bin> --overlay PATH [--addr 0xADDR --bytes HEX] [--out OUT_BIN]
+  blooddec call-path <bin> <from> <to> [--overlay PATH] [--max-depth N] (always JSON)
+  blooddec match-funcs <binA> <binB> [--overlay PATH] [--min-score N] [--limit N] (always JSON)
+  blooddec inspect-container <archive> [--extract MEMBER --out PATH] (always JSON)
+  blooddec verify <reconstructed.c> [--harness FILE] [--timeout MS] (always JSON)
+  blooddec trace <bin> --bp SYM|0xADDR[,...] [--args STR] [--read-mem 0xADDR --mem-len N] [--max-hits N] [--timeout MS] (always JSON)
+  blooddec doctor [--json]
+  blooddec setup [--client claude|cursor|codex|antigravity|all] [--target BIN] [--overlay PATH] [--dry-run] [--json]
   blooddec mcp <bin> [--overlay PATH]
   blooddec mcp-http <bin> [--port N] [--overlay PATH]
 
@@ -114,8 +121,29 @@ fn subcommand_help(cmd: str) -> str {
     if cmd == "patch" {
         return "blooddec patch <bin> --overlay PATH [--addr 0xADDR --bytes HEX] [--out OUT_BIN]\nRecord hex byte patch in overlay and/or write patched binary copy to --out OUT_BIN.\n"
     }
+    if cmd == "call-path" {
+        return "blooddec call-path <bin> <from> <to> [--overlay PATH] [--max-depth N]\nFind shortest direct call-graph path (BFS) between two functions (always JSON).\nJSON keys: found, hops, path[{name, addr, call_site}], visited_nodes, limitations.\n"
+    }
+    if cmd == "match-funcs" {
+        return "blooddec match-funcs <binA> <binB> [--overlay PATH] [--min-score N] [--limit N]\nMatch functions structurally across binaries including stripped binaries (always JSON).\nJSON keys: left_binary, right_binary, matches[{left, right, score, reason}], matched_count, unmatched_left, unmatched_right, limitations.\n"
+    }
+    if cmd == "inspect-container" {
+        return "blooddec inspect-container <archive> [--extract MEMBER --out PATH]\nStatically inspect ZIP/APK/JAR/IPA/MSIX/ar archives and optionally extract a member (always JSON).\nJSON keys: format, members[{name, size, compressed_size, method, kind}], total_members, native_candidates, extracted?, limitations.\n"
+    }
+    if cmd == "verify" {
+        return "blooddec verify <reconstructed.c> [--harness FILE] [--timeout MS]\nCompile and run reconstructed C + optional harness with PR_SET_NO_NEW_PRIVS and wall-clock timeout (always JSON).\nJSON keys: compiled, passed, compiler, exit_code, timed_out, stdout, stderr, elapsed_ms.\n"
+    }
+    if cmd == "trace" {
+        return "blooddec trace <bin> --bp SYM|0xADDR[,...] [--args STR] [--read-mem 0xADDR] [--mem-len N] [--max-hits N] [--timeout MS]\nRun Linux ELF under read-only ptrace breakpoints (PIE-aware) and snapshot registers + optional memory (always JSON).\nJSON keys: ok, load_base, hits[{hit, vaddr, runtime_addr, regs, memory?}], hit_count, exited, exit_code, timed_out, limitations.\n"
+    }
+    if cmd == "doctor" {
+        return "blooddec doctor [--json]\nCheck host compiler/debugger readiness and MCP client registrations (Claude Code, Cursor, Codex, Antigravity).\nJSON keys: ok, version, binary_path, tools, capabilities, clients[].\n"
+    }
+    if cmd == "setup" {
+        return "blooddec setup [--client claude|cursor|codex|antigravity|all] [--target BIN] [--overlay PATH] [--dry-run] [--json]\nBack up existing client config (.bak) and register blooddec MCP server (use --dry-run to preview).\nJSON keys: ok, dry_run, actions[{client, config_path, status, backup_path}].\n"
+    }
     if cmd == "mcp" {
-        return "blooddec mcp <bin> [--overlay PATH]\nStart MCP JSON-RPC 2.0 server over stdio (30 tools, 4 resources, 3 templates, 4 prompts).\nPass --overlay PATH to persist symbol renames, comments, signatures, structs, and patches.\n"
+        return "blooddec mcp <bin> [--overlay PATH]\nStart MCP JSON-RPC 2.0 server over stdio (37 tools, 4 resources, 3 templates, 4 prompts).\nPass --overlay PATH to persist symbol renames, comments, signatures, structs, and patches.\n"
     }
     if cmd == "mcp-http" {
         return "blooddec mcp-http <bin> [--port N] [--overlay PATH]\nStart loopback-only Streamable HTTP MCP server at http://127.0.0.1:<port>/mcp (default port=8765).\n"
@@ -474,7 +502,9 @@ fn is_known_cmd(cmd: str) -> bool {
     cmd == "disasm" || cmd == "ir" || cmd == "cfg" || cmd == "xrefs" || cmd == "callgraph" ||
     cmd == "strings" || cmd == "hexdump" || cmd == "search" || cmd == "find-constants" ||
     cmd == "demangle" || cmd == "diff" || cmd == "export-c" || cmd == "cache" || cmd == "batch" ||
-    cmd == "annotate" || cmd == "patch" || cmd == "mcp" || cmd == "mcp-http"
+    cmd == "annotate" || cmd == "patch" || cmd == "call-path" || cmd == "match-funcs" ||
+    cmd == "inspect-container" || cmd == "verify" || cmd == "trace" || cmd == "doctor" ||
+    cmd == "setup" || cmd == "mcp" || cmd == "mcp-http"
 }
 
 fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, BdNative } fails { std.sys.IoError } {
@@ -508,6 +538,26 @@ fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, 
     if !is_known_cmd(cmd) {
         return cli_err(as_json, "unknown_command", "unknown command '${cmd}'. Run 'blooddec --help' for usage.", 2u8)
     }
+
+    if cmd == "doctor" {
+        let self_p = self_binary_path()
+        std.sys.Stdio.write_out("${run_doctor_json(self_p)}\n")?
+        return 0u8
+    }
+    if cmd == "setup" {
+        let self_p = self_binary_path()
+        let client = flag_val(args, "--client")
+        let tgt = flag_val(args, "--target")
+        let ovp = flag_val(args, "--overlay")
+        let dry = has_flag(args, "--dry-run")
+        let (ok, out) = run_setup_json(self_p, client, tgt, ovp, dry)
+        if !ok {
+            return cli_err(as_json, "setup_error", out, 2u8)
+        }
+        std.sys.Stdio.write_out("${out}\n")?
+        return 0u8
+    }
+
     if args.len() < 2u64 {
         return cli_err(as_json, "missing_argument", "${cmd} requires at least one argument. Run 'blooddec help ${cmd}'.", 2u8)
     }
@@ -515,6 +565,27 @@ fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, 
     let path = args[1].clone()
     let overlay_path = flag_val(args, "--overlay")
     let cache_path = flag_val(args, "--cache")
+
+    if cmd == "inspect-container" {
+        let ext_m = flag_val(args, "--extract")
+        let out_p = flag_val(args, "--out")
+        let (ok, out) = inspect_container_file_json(path, ext_m, out_p)
+        if !ok {
+            return cli_err(true, "container_error", out, 1u8)
+        }
+        std.sys.Stdio.write_out("${out}\n")?
+        return 0u8
+    }
+    if cmd == "verify" {
+        let h_file = flag_val(args, "--harness")
+        let t_ms = parse_u64_flag(args, "--timeout", 5000u64).to_u32()
+        let (ok, out) = verify_reconstruction_json(path, h_file, t_ms)
+        if !ok {
+            return cli_err(true, "verify_error", out, 1u8)
+        }
+        std.sys.Stdio.write_out("${out}\n")?
+        return 0u8
+    }
 
     if cmd == "demangle" {
         let dm = demangle_name(path)
@@ -743,6 +814,54 @@ fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, 
             }
             std.sys.Stdio.write_out(st_j)?
         }
+        return 0u8
+    }
+    if cmd == "call-path" {
+        if args.len() < 4u64 {
+            return cli_err(true, "missing_argument", "call-path requires <bin> <from> <to>", 2u8)
+        }
+        let md = parse_u64_flag(args, "--max-depth", 16u64)
+        let (ok, out) = find_call_path_json(bin, ov, args[2], args[3], md)
+        if !ok {
+            return cli_err(true, "call_path_error", out, 1u8)
+        }
+        std.sys.Stdio.write_out("${out}\n")?
+        return 0u8
+    }
+    if cmd == "match-funcs" {
+        if args.len() < 3u64 {
+            return cli_err(true, "missing_argument", "match-funcs requires <binA> <binB>", 2u8)
+        }
+        let bin_b = try { load_binary_opts(args[2], false)? } catch { _ => {
+            return cli_err(true, "io_error", "failed to load second binary: ${args[2]}", 1u8)
+        }}
+        let min_sc = parse_u64_flag(args, "--min-score", 70u64)
+        let lim = parse_u64_flag(args, "--limit", 200u64)
+        let out = match_functions_json(ctx_h, bin, ov, bin_b, overlay_empty(), min_sc, lim)
+        std.sys.Stdio.write_out("${out}\n")?
+        return 0u8
+    }
+    if cmd == "trace" {
+        let bp = flag_val(args, "--bp")
+        if bp.is_empty() {
+            return cli_err(true, "missing_flag", "trace requires --bp SYM|0xADDR[,...]", 2u8)
+        }
+        let extra = flag_val(args, "--args")
+        let rm_s = flag_val(args, "--read-mem")
+        let rm_addr: u64 = if !rm_s.is_empty() {
+            match parse_addr_u64(rm_s) {
+                .Some(a) => a
+                .None => return cli_err(true, "invalid_arg", "invalid hex --read-mem: ${rm_s}", 2u8)
+            }
+        } else { 0u64 }
+        let rm_len = parse_u64_flag(args, "--mem-len", 0u64).to_u32()
+        let max_h = parse_u64_flag(args, "--max-hits", 1u64).to_u32()
+        let t_ms = parse_u64_flag(args, "--timeout", 3000u64).to_u32()
+        let (ok, out) = trace_binary_json(bin, ov, bp, extra, rm_addr, rm_len, max_h, t_ms)
+        if !ok {
+            return cli_err(true, "trace_error", out, 1u8)
+        }
+        std.sys.Stdio.write_out("${out}\n")?
         return 0u8
     }
     if cmd == "mcp" {

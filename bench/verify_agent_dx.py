@@ -21,7 +21,7 @@ def run(args):
 
 # 1. Exit codes & JSON error envelopes
 r = run(["--help"])
-assert r.returncode == 0 and "blooddec 0.4.2" in r.stdout and "find-constants" in r.stdout, r
+assert r.returncode == 0 and "blooddec 0.5.0" in r.stdout and "find-constants" in r.stdout, r
 
 r = run(["bogus"])
 assert r.returncode == 2 and "unknown command" in r.stderr, (r.returncode, r.stderr)
@@ -114,13 +114,13 @@ try:
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "dx", "version": "1"}}
     })
-    assert st == 200 and sid and "30 tools" in init_r["result"]["instructions"], (st, sid, init_r)
+    assert st == 200 and sid and "37 tools" in init_r["result"]["instructions"], (st, sid, init_r)
     post({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid)
 
     # Call tools/list TWICE to test both uncached build and 128 KiB static tools_cache hit!
     st1, _, tl1, sz1 = post({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, sid)
     st2, _, tl2, sz2 = post({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}, sid)
-    assert st1 == 200 and st2 == 200 and len(tl1["result"]["tools"]) == 30 and len(tl2["result"]["tools"]) == 30
+    assert st1 == 200 and st2 == 200 and len(tl1["result"]["tools"]) == 37 and len(tl2["result"]["tools"]) == 37
     assert tl1["result"]["tools"] == tl2["result"]["tools"]
 
     # Verify gzip-compressed static tools/list cache hit
@@ -131,7 +131,7 @@ try:
     gz_raw = gz_resp.read()
     assert gz_resp.status == 200 and gz_resp.getheader("Content-Encoding") == "gzip", (gz_resp.status, gz_resp.getheaders())
     gz_dec = json.loads(_gzip.decompress(gz_raw))
-    assert len(gz_dec["result"]["tools"]) == 30 and len(gz_raw) < sz1 // 4, (len(gz_raw), sz1)
+    assert len(gz_dec["result"]["tools"]) == 37 and len(gz_raw) < sz1 // 4, (len(gz_raw), sz1)
 
     st_p, _, pr_l, _ = post({"jsonrpc": "2.0", "id": 4, "method": "prompts/list", "params": {}}, sid)
     assert st_p == 200 and len(pr_l["result"]["prompts"]) == 4, pr_l
@@ -140,6 +140,20 @@ try:
 
     st_rt, _, rt_r, _ = post({"jsonrpc": "2.0", "id": 6, "method": "resources/read", "params": {"uri": "binary://function/hash_u32"}}, sid)
     assert st_rt == 200 and "hash_u32" in json.loads(rt_r["result"]["contents"][0]["text"])["c_code"], rt_r
+
+    # Verify HTTP session-scoped retained evidence paging (decompile summary -> inspect_view)
+    st_ev1, _, ev1_r, _ = post({
+        "jsonrpc": "2.0", "id": 601, "method": "tools/call",
+        "params": {"name": "decompile_function", "arguments": {"target": "hash_u32", "detail": "summary"}}
+    }, sid)
+    ev1_j = json.loads(ev1_r["result"]["content"][0]["text"])
+    assert st_ev1 == 200 and ev1_j.get("truncated") is True and ev1_j["evidence_id"] == "ev_1", ev1_j
+    st_ev2, _, ev2_r, _ = post({
+        "jsonrpc": "2.0", "id": 602, "method": "tools/call",
+        "params": {"name": "inspect_view", "arguments": {"evidence_id": "ev_1", "mode": "lines", "offset": 0, "limit": 5}}
+    }, sid)
+    ev2_j = json.loads(ev2_r["result"]["content"][0]["text"])
+    assert st_ev2 == 200 and ev2_j["evidence_id"] == "ev_1" and len(ev2_j["chunk"]) > 0, ev2_j
 
     # BUG-04 regression: tool call with argument containing "tools/list" must NOT be hijacked by static cache
     st_hij, _, hij_r, _ = post({
@@ -167,7 +181,7 @@ try:
     assert br.status == 400, br.status
 
     conn.close()
-    print(f"=== 6. MCP STREAMABLE HTTP (30 tools={sz1}B, gzip={len(gz_raw)}B, 4 prompts, templates, security/session regressions): OK ===")
+    print(f"=== 6. MCP STREAMABLE HTTP (37 tools={sz1}B, gzip={len(gz_raw)}B, evidence paging, 4 prompts, templates, security/session regressions): OK ===")
 finally:
     srv.terminate()
     try:

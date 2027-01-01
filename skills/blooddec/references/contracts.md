@@ -121,3 +121,22 @@ With `--json`, errors are written to stderr as `{"error":true,"code":"...","mess
 | `blooddec patch <bin> --overlay P [--addr A --bytes H] [--out OUT]` | `apply_patch` | JSON |
 | `blooddec mcp <bin> [--overlay P]` | MCP stdio server | JSON-RPC 2.0 |
 | `blooddec mcp-http <bin> [--port N] [--overlay P]` | MCP Streamable HTTP server | HTTP + JSON-RPC 2.0 |
+
+---
+
+## Wave 7 Additions (v0.5.0 — 7 New MCP Tools ↔ 7 New CLI Commands)
+
+| # | MCP Tool | CLI Equivalent | Key Inputs | Key JSON Outputs |
+| --: | --- | --- | --- | --- |
+| 31 | `inspect_view` | *(MCP session paging)* | `evidence_id?` (`"list"` or `"ev_N"`), `mode?` (`"lines"\|"bytes"\|"search"`), `offset?`, `limit?`, `query?` | `retained[]`/`count` or `evidence_id`, `chunk`/`matches[]`, `has_more` |
+| 32 | `doctor` | `blooddec doctor [--json]` | `{}` | `ok`, `version`, `binary_path`, `tools{clang,gcc,gdb,blood}`, `capabilities{}`, `clients[]` |
+| 33 | `call_path` | `blooddec call-path <bin> <from> <to> [--max-depth N]` | `from`, `to`, `max_depth?` (default `16`) | `found`, `hops`, `path[{name, addr, call_site}]`, `visited_nodes`, `limitations[]` |
+| 34 | `match_functions` | `blooddec match-funcs <binA> <binB> [--min-score N] [--limit N]` | `other_path`, `other_overlay?`, `min_score?` (default `70`), `limit?` | `left_binary`, `right_binary`, `matches[{left, right, score, reason}]`, `matched_count`, `unmatched_left`, `unmatched_right`, `limitations[]` |
+| 35 | `inspect_container` | `blooddec inspect-container <archive> [--extract M --out P]` | `path`, `extract_member?`, `out_path?` | `format`, `members[{name, size, compressed_size, method, kind}]`, `total_members`, `native_candidates`, `extracted?`, `limitations[]` |
+| 36 | `verify_reconstruction` | `blooddec verify <c_file> [--harness H] [--timeout MS]` | `c_file`, `harness_file?`, `timeout_ms?` (default `5000`) | `compiled`, `passed`, `compiler`, `exit_code`, `timed_out`, `stdout`, `stderr`, `elapsed_ms`, `limitations[]` |
+| 37 | `trace_run` | `blooddec trace <bin> --bp SYM\|0xADDR [--args S] [--read-mem 0xA --mem-len N] [--max-hits N] [--timeout MS]` | `breakpoints`, `args?`, `read_mem_addr?`, `read_mem_len?`, `max_hits?`, `timeout_ms?` | `ok`, `load_base`, `hits[{hit, vaddr, runtime_addr, regs, memory?}]`, `hit_count`, `exited`, `exit_code`, `timed_out`, `limitations[]` |
+| — | *(CLI client installer)* | `blooddec setup [--client claude\|cursor\|codex\|antigravity\|all] [--target BIN] [--overlay PATH] [--dry-run] [--json]` | `--client`, `--target`, `--overlay`, `--dry-run` | `ok`, `dry_run`, `actions[{client, config_path, status, backup_path}]` |
+
+### Agent Result Budget Contract (`v0.5.0`)
+- `decompile_function`, `disassemble`, `get_ir`, and `get_cfg` accept optional `detail: "auto" | "summary" | "complete"` and `max_bytes` (default `32768`).
+- Any output exceeding `max_bytes` (or requested with `detail: "summary"`) is retained in-session under `evidence_id` (`ev_N`) and returns `{truncated: true, evidence_id, total_bytes, total_lines, returned_bytes, preview, next: {tool: "inspect_view", arguments: {...}}, limitations: [...]}`.

@@ -3,6 +3,7 @@ namespace blooddec
 struct HttpSessionEntry {
     id: str
     session: mcp.Session
+    ev_store: EvidenceStore
 }
 
 fn find_session_idx(sessions: [HttpSessionEntry], sid: str) -> Option<u64> {
@@ -26,13 +27,14 @@ fn dispatch_mcp_body_bytes(
     bin: LoadedBinary,
     mut overlay: OverlayStore,
     overlay_path: str,
+    mut ev_store: EvidenceStore,
     body: [u8],
-) -> Option<std.bytes.Bytes> needs { std.sys.Fs, BdNative } {
+) -> Option<std.bytes.Bytes> needs { std.sys.Env, std.sys.Fs, BdNative } {
     match session.feed(body) {
         .Some(ev) => {
             match ev {
                 .CallTool { call } => {
-                    let res = handle_tool_call(ctx_h, bin, mut overlay, overlay_path, call)
+                    let res = handle_tool_call(ctx_h, bin, mut overlay, overlay_path, mut ev_store, call)
                     let _ = session.reply_tool(call.id, move res)
                 }
                 .ReadResource { request } => {
@@ -74,6 +76,7 @@ fn serve_session_request(
     bin: LoadedBinary,
     mut overlay: OverlayStore,
     overlay_path: str,
+    mut ev_store: EvidenceStore,
     sid_bytes: [u8],
     body: [u8],
     enc_pref: u32,
@@ -84,7 +87,7 @@ fn serve_session_request(
     mut tools_len: u64,
     mut res_cache: Vec<u8>,
     mut res_len: u64,
-) needs { std.sys.Fs, BdNative } {
+) needs { std.sys.Env, std.sys.Fs, BdNative } {
     let id_len: u64 = 0u64
     let rpc_kind = if allow_static_cache {
         BdNative.http_classify_static_rpc(body, mut id_buf, mut id_len)
@@ -100,7 +103,7 @@ fn serve_session_request(
         return
     }
 
-    let reply_opt = dispatch_mcp_body_bytes(mut session, ctx_h, bin, mut overlay, overlay_path, body)
+    let reply_opt = dispatch_mcp_body_bytes(mut session, ctx_h, bin, mut overlay, overlay_path, mut ev_store, body)
     match reply_opt {
         .Some(rb) => {
             let rv = rb.view_of()
@@ -138,14 +141,14 @@ pub fn serve_mcp_http(
     mut overlay: OverlayStore,
     overlay_path: str,
     port: u16,
-) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, BdNative } {
+) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, BdNative } {
     let lfd = BdNative.http_listen(port.to_u32())
     if lfd < 0i32 {
         std.sys.Stdio.eprintln("blooddec: failed to bind 127.0.0.1:${std.text.show(port.to_u64())}")
         return false
     }
     defer BdNative.http_close(lfd)
-    std.sys.Stdio.eprintln("blooddec ${BLOODDEC_VERSION} mcp-http listening on http://127.0.0.1:${std.text.show(port.to_u64())}/mcp (keep-alive, gzip/deflate, 30 tools, 4 resources, 3 templates, 4 prompts)")
+    std.sys.Stdio.eprintln("blooddec ${BLOODDEC_VERSION} mcp-http listening on http://127.0.0.1:${std.text.show(port.to_u64())}/mcp (keep-alive, gzip/deflate, 37 tools, 4 resources, 3 templates, 4 prompts)")
 
     let rx_buf = Vec.filled<u8>(262144u64, 0u8)
     let sid_buf = Vec.filled<u8>(64u64, 0u8)
@@ -211,6 +214,7 @@ pub fn serve_mcp_http(
                         let sbytes: [u8] = req_sid
                         serve_session_request(
                             cfd, mut sessions[idx].session, ctx_h, bin, mut overlay, overlay_path,
+                            mut sessions[idx].ev_store,
                             sbytes, body, meta.enc_pref, keep_alive_u, true,
                             mut id_buf, mut tools_cache, mut tools_len, mut res_cache, mut res_len,
                         )
@@ -230,16 +234,18 @@ pub fn serve_mcp_http(
                                 send_empty_http(cfd, 500i32, 0u32)
                                 break
                             }}
+                            let ev_s = new_evidence_store()
                             let nsbytes: [u8] = new_sid
                             serve_session_request(
                                 cfd, mut sess, ctx_h, bin, mut overlay, overlay_path,
+                                mut ev_s,
                                 nsbytes, body, meta.enc_pref, keep_alive_u, false,
                                 mut id_buf, mut tools_cache, mut tools_len, mut res_cache, mut res_len,
                             )
                             if sessions.len() >= 256u64 {
                                 sessions = remove_session_at(move sessions, 0u64)
                             }
-                            sessions.push(HttpSessionEntry { id: new_sid, session: move sess })
+                            sessions.push(HttpSessionEntry { id: new_sid, session: move sess, ev_store: move ev_s })
                         }
                     }
                 }

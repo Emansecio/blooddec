@@ -1,0 +1,15 @@
+{
+  "name": "blooddec",
+  "version": "0.5.0",
+  "description": "Ultra-fast 1 MiB native binary decompiler in Blood + C11 with 100% CLI/MCP parity and agent-first reverse engineering workflows.",
+  "repository": "https://github.com/Emansecio/blooddec",
+  "skills": [
+    "./skills/blooddec"
+  ],
+  "mcpServers": {
+    "blooddec": {
+      "command": "blooddec",
+      "args": ["mcp", "${BLOODDEC_TARGET_BIN}"]
+    }
+  }
+}

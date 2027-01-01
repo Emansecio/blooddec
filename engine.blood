@@ -313,6 +313,37 @@ pub shareable extern service BdNative {
         resp: [u8],
         mut out_buf: [u8],
     ) -> u64 = "bd_api_http_extract_result_obj"
+    fn check_tool(
+        name: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "bd_api_check_tool"
+    fn inspect_container(
+        data: [u8],
+        extract_member: [u8],
+        out_path: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "bd_api_inspect_container"
+    fn verify_c(
+        c_file: [u8],
+        harness_file: [u8],
+        timeout_ms: u32,
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "bd_api_verify_c"
+    fn trace_run(
+        bin_path: [u8],
+        args_nul: [u8],
+        bp_vaddrs: [u64],
+        is_pie: u32,
+        read_mem_addr: u64,
+        read_mem_len: u32,
+        max_hits: u32,
+        timeout_ms: u32,
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "bd_api_trace_run"
 }
 
 @repr(C)
