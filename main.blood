@@ -662,7 +662,10 @@ fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, 
 
     let want_hash = cmd == "cache" || cmd == "diff" || cmd == "mcp" || cmd == "mcp-http" ||
                     (cmd == "info" && as_json) || !cache_path.is_empty()
-    let bin = try { load_binary_opts(path, want_hash)? } catch { _ => {
+    let want_funcs = !(cmd == "sections" || cmd == "imports" || cmd == "exports" ||
+                       cmd == "strings" || cmd == "hexdump" || cmd == "search" ||
+                       cmd == "find-constants" || cmd == "types" || cmd == "rtti" || cmd == "patch")
+    let bin = try { load_binary_mode(path, want_hash, want_funcs)? } catch { _ => {
         return cli_err(as_json, "load_failed", "failed to load binary: ${path}", 1u8)
     }}
     let ov = overlay_load(overlay_path)

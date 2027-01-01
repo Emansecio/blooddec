@@ -421,7 +421,7 @@ fn inside_eh_range(eh: [BdEhFunc], n_eh: u64, addr: u64) -> bool {
     addr > ef.start && addr < ef.end
 }
 
-fn load_elf64_image(path: str, move bytes: Vec<u8>, file: binfmt.Elf64File, want_hash: bool) -> LoadedBinary needs { BdNative } {
+fn load_elf64_image(path: str, move bytes: Vec<u8>, file: binfmt.Elf64File, want_hash: bool, want_funcs: bool) -> LoadedBinary needs { BdNative } {
     let arch: u32 = if file.ehdr.e_machine == binfmt.EM_AARCH64 { ARCH_AARCH64 }
         else if file.ehdr.e_machine == EM_RISCV_VAL { ARCH_RV64 }
         else { ARCH_X86_64 }
@@ -564,73 +564,75 @@ fn load_elf64_image(path: str, move bytes: Vec<u8>, file: binfmt.Elf64File, want
         })
     }
 
-    // Parse .eh_frame CFI FDEs for exact stripped function bounds (O(1) Map lookup!)
+    // Parse .eh_frame CFI FDEs & prologue discovery only when needed by caller
     let eh_count: u64 = 0u64
-    let eh_out: Vec<BdEhFunc> = []
-    let n_eh: u64 = 0u64
-    let known = std.Map.new<u64, u64>()
-    let fi0: u64 = 0u64
-    while fi0 < funcs.len() {
-        if !known.contains(funcs[fi0].addr) {
-            known.insert(funcs[fi0].addr, fi0)
+    if want_funcs {
+        let eh_out: Vec<BdEhFunc> = []
+        let n_eh: u64 = 0u64
+        let known = std.Map.new<u64, u64>()
+        let fi0: u64 = 0u64
+        while fi0 < funcs.len() {
+            if !known.contains(funcs[fi0].addr) {
+                known.insert(funcs[fi0].addr, fi0)
+            }
+            fi0 = fi0 + 1u64
         }
-        fi0 = fi0 + 1u64
-    }
-    if eh_size > 0u64 && eh_off <= bview.len() && eh_size <= bview.len() - eh_off {
-        let est_eh = eh_size / 16u64 + 16u64
-        let eh_cap: u64 = if est_eh > 32768u64 { 32768u64 } else if est_eh < 64u64 { 64u64 } else { est_eh }
-        eh_out = Vec.filled<BdEhFunc>(eh_cap, BdEhFunc { start: 0u64, end: 0u64 })
-        n_eh = BdNative.parse_eh_frame(bview[eh_off..(eh_off + eh_size)], eh_vaddr, mut eh_out)
-        eh_count = n_eh
-        let ei: u64 = 0u64
-        while ei < n_eh {
-            let ef = eh_out[ei]
-            let fsz = if ef.end > ef.start { ef.end - ef.start } else { 0u64 }
-            match known.lookup(ef.start) {
-                .None => {
+        if eh_size > 0u64 && eh_off <= bview.len() && eh_size <= bview.len() - eh_off {
+            let est_eh = eh_size / 16u64 + 16u64
+            let eh_cap: u64 = if est_eh > 32768u64 { 32768u64 } else if est_eh < 64u64 { 64u64 } else { est_eh }
+            eh_out = Vec.filled<BdEhFunc>(eh_cap, BdEhFunc { start: 0u64, end: 0u64 })
+            n_eh = BdNative.parse_eh_frame(bview[eh_off..(eh_off + eh_size)], eh_vaddr, mut eh_out)
+            eh_count = n_eh
+            let ei: u64 = 0u64
+            while ei < n_eh {
+                let ef = eh_out[ei]
+                let fsz = if ef.end > ef.start { ef.end - ef.start } else { 0u64 }
+                match known.lookup(ef.start) {
+                    .None => {
+                        let idx = funcs.len()
+                        known.insert(ef.start, idx)
+                        funcs.push(FuncInfo {
+                            addr: ef.start,
+                            size: fsz,
+                            name: "",
+                            from_sym: false,
+                        })
+                    }
+                    .Some(idx) => {
+                        if fsz > 0u64 && funcs[idx].size == 0u64 {
+                            funcs[idx].size = fsz
+                        }
+                    }
+                }
+                ei = ei + 1u64
+            }
+        }
+
+        // Fast native discovery scan over .text to catch functions missing from .eh_frame
+        if text_size > 0u64 && text_off <= bview.len() && text_size <= bview.len() - text_off {
+            let est_d = text_size / 16u64 + 32u64
+            let disc_cap: u64 = if est_d > 16384u64 { 16384u64 } else if est_d < 64u64 { 64u64 } else { est_d }
+            let disc = Vec.filled<u64>(disc_cap, 0u64)
+            let n_found = BdNative.discover_funcs(arch, bview[text_off..(text_off + text_size)], text_vaddr, mut disc)
+            let di: u64 = 0u64
+            while di < n_found {
+                let a = disc[di]
+                if !known.contains(a) && !inside_eh_range(eh_out, n_eh, a) {
                     let idx = funcs.len()
-                    known.insert(ef.start, idx)
+                    known.insert(a, idx)
                     funcs.push(FuncInfo {
-                        addr: ef.start,
-                        size: fsz,
+                        addr: a,
+                        size: 0u64,
                         name: "",
                         from_sym: false,
                     })
                 }
-                .Some(idx) => {
-                    if fsz > 0u64 && funcs[idx].size == 0u64 {
-                        funcs[idx].size = fsz
-                    }
-                }
+                di = di + 1u64
             }
-            ei = ei + 1u64
         }
-    }
 
-    // Fast native discovery scan over .text to catch functions missing from .eh_frame
-    if text_size > 0u64 && text_off <= bview.len() && text_size <= bview.len() - text_off {
-        let est_d = text_size / 16u64 + 32u64
-        let disc_cap: u64 = if est_d > 16384u64 { 16384u64 } else if est_d < 64u64 { 64u64 } else { est_d }
-        let disc = Vec.filled<u64>(disc_cap, 0u64)
-        let n_found = BdNative.discover_funcs(arch, bview[text_off..(text_off + text_size)], text_vaddr, mut disc)
-        let di: u64 = 0u64
-        while di < n_found {
-            let a = disc[di]
-            if !known.contains(a) && !inside_eh_range(eh_out, n_eh, a) {
-                let idx = funcs.len()
-                known.insert(a, idx)
-                funcs.push(FuncInfo {
-                    addr: a,
-                    size: 0u64,
-                    name: "",
-                    from_sym: false,
-                })
-            }
-            di = di + 1u64
-        }
+        funcs.sort_by(|a, b| a.addr.cmp(b.addr))
     }
-
-    funcs.sort_by(|a, b| a.addr.cmp(b.addr))
 
     let b3 = if want_hash { compute_blake3_hex(bview) } else { "" }
     LoadedBinary {
@@ -912,14 +914,18 @@ fn load_pe_exports(
 }
 
 pub fn load_binary(path: str) -> LoadedBinary needs { std.sys.Fs, BdNative } fails { std.sys.IoError, std.Malformed } {
-    load_binary_opts(path, true)?
+    load_binary_mode(path, true, true)?
 }
 
 pub fn load_binary_opts(path: str, want_hash: bool) -> LoadedBinary needs { std.sys.Fs, BdNative } fails { std.sys.IoError, std.Malformed } {
+    load_binary_mode(path, want_hash, true)?
+}
+
+pub fn load_binary_mode(path: str, want_hash: bool, want_funcs: bool) -> LoadedBinary needs { std.sys.Fs, BdNative } fails { std.sys.IoError, std.Malformed } {
     let bytes = std.sys.Fs.read(path)?
     let bview: [u8] = bytes
     match binfmt.parse_elf64(bview) {
-        .Some(elf) => return load_elf64_image(path.clone(), move bytes, elf, want_hash),
+        .Some(elf) => return load_elf64_image(path.clone(), move bytes, elf, want_hash, want_funcs),
         .None => {}
     }
     if bview.len() >= 52u64 && bview[0] == 0x7Fu8 && bview[1] == 69u8 && bview[2] == 76u8 && bview[3] == 70u8 && bview[4] == 1u8 {

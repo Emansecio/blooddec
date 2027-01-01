@@ -87,6 +87,10 @@ fn serve_session_request(
     mut tools_len: u64,
     mut res_cache: Vec<u8>,
     mut res_len: u64,
+    mut tmpl_cache: Vec<u8>,
+    mut tmpl_len: u64,
+    mut prompt_cache: Vec<u8>,
+    mut prompt_len: u64,
 ) needs { std.sys.Env, std.sys.Fs, BdNative } {
     let id_len: u64 = 0u64
     let rpc_kind = if allow_static_cache {
@@ -102,6 +106,16 @@ fn serve_session_request(
         let _ = BdNative.http_send_static_rpc(cfd, sid_bytes, id_buf[0u64..id_len], rv[0u64..res_len], enc_pref, keep_alive)
         return
     }
+    if rpc_kind == 3i32 && tmpl_len > 0u64 && id_len > 0u64 {
+        let tv: [u8] = tmpl_cache
+        let _ = BdNative.http_send_static_rpc(cfd, sid_bytes, id_buf[0u64..id_len], tv[0u64..tmpl_len], enc_pref, keep_alive)
+        return
+    }
+    if rpc_kind == 4i32 && prompt_len > 0u64 && id_len > 0u64 {
+        let pv: [u8] = prompt_cache
+        let _ = BdNative.http_send_static_rpc(cfd, sid_bytes, id_buf[0u64..id_len], pv[0u64..prompt_len], enc_pref, keep_alive)
+        return
+    }
 
     let reply_opt = dispatch_mcp_body_bytes(mut session, ctx_h, bin, mut overlay, overlay_path, mut ev_store, body)
     match reply_opt {
@@ -113,8 +127,15 @@ fn serve_session_request(
             } else if rpc_kind == 2i32 && res_len == 0u64 && rv.len() > 0u64 {
                 let n = BdNative.http_extract_result_obj(rv, mut res_cache)
                 if n > 0u64 { res_len = n }
+            } else if rpc_kind == 3i32 && tmpl_len == 0u64 && rv.len() > 0u64 {
+                let n = BdNative.http_extract_result_obj(rv, mut tmpl_cache)
+                if n > 0u64 { tmpl_len = n }
+            } else if rpc_kind == 4i32 && prompt_len == 0u64 && rv.len() > 0u64 {
+                let n = BdNative.http_extract_result_obj(rv, mut prompt_cache)
+                if n > 0u64 { prompt_len = n }
             }
-            let _ = BdNative.http_send_resp(cfd, 200i32, sid_bytes, rv, enc_pref, keep_alive, 6u32)
+            let clvl: u32 = if rv.len() <= 2048u64 { 4u32 } else { 6u32 }
+            let _ = BdNative.http_send_resp(cfd, 200i32, sid_bytes, rv, enc_pref, keep_alive, clvl)
         }
         .None => {
             let empty_b: [u8] = []
@@ -133,6 +154,17 @@ fn remove_session_at(move sessions: Vec<HttpSessionEntry>, drop_idx: u64) -> Vec
         i = i + 1u64
     }
     move out
+}
+
+fn bytes_eq_str(b: [u8], s: str) -> bool {
+    let sb: [u8] = s
+    if b.len() != sb.len() { return false }
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] != sb[i] { return false }
+        i = i + 1u64
+    }
+    true
 }
 
 pub fn serve_mcp_http(
@@ -155,8 +187,12 @@ pub fn serve_mcp_http(
     let id_buf = Vec.filled<u8>(128u64, 0u8)
     let tools_cache = Vec.filled<u8>(131072u64, 0u8)
     let tools_len: u64 = 0u64
-    let res_cache = Vec.filled<u8>(16384u64, 0u8)
+    let res_cache = Vec.filled<u8>(8192u64, 0u8)
     let res_len: u64 = 0u64
+    let tmpl_cache = Vec.filled<u8>(8192u64, 0u8)
+    let tmpl_len: u64 = 0u64
+    let prompt_cache = Vec.filled<u8>(8192u64, 0u8)
+    let prompt_len: u64 = 0u64
 
     let sessions: Vec<HttpSessionEntry> = []
     let seq: u64 = 1u64
@@ -166,6 +202,7 @@ pub fn serve_mcp_http(
         if cfd < 0i32 { continue }
 
         let keep_conn = true
+        let pinned_idx: Option<u64> = .None
         while keep_conn {
             let meta = empty_http_meta()
             let rrc = BdNative.http_read_req(cfd, mut rx_buf, mut sid_buf, mut meta)
@@ -181,16 +218,16 @@ pub fn serve_mcp_http(
             if keep_alive_u == 0u32 { keep_conn = false }
 
             let sv: [u8] = sid_buf
-            let req_sid = if meta.sid_len > 0u32 {
-                try { std.text.from_utf8_slice(sv[0u64..meta.sid_len.to_u64()])?.clone() } catch { _ => "" }
-            } else { "" }
+            let sid_slice = sv[0u64..meta.sid_len.to_u64()]
 
             if !loopback_ok {
                 send_empty_http(cfd, 403i32, keep_alive_u)
             } else if !path_is_mcp {
                 send_empty_http(cfd, 404i32, keep_alive_u)
             } else if meta.method == 3u32 {
-                if !req_sid.is_empty() {
+                pinned_idx = .None
+                if meta.sid_len > 0u32 {
+                    let req_sid = try { std.text.from_utf8_slice(sid_slice)?.clone() } catch { _ => "" }
                     match find_session_idx(sessions, req_sid) {
                         .Some(didx) => {
                             sessions = remove_session_at(move sessions, didx)
@@ -208,19 +245,34 @@ pub fn serve_mcp_http(
             } else {
                 let rv: [u8] = rx_buf
                 let body = rv[0u64..meta.body_len.to_u64()]
-                let idx_opt: Option<u64> = if req_sid.is_empty() { .None } else { find_session_idx(sessions, req_sid) }
+                let idx_opt: Option<u64> = if meta.sid_len == 0u32 {
+                    .None
+                } else {
+                    let fast_hit: Option<u64> = match pinned_idx {
+                        .Some(pi) => if pi < sessions.len() && bytes_eq_str(sid_slice, sessions[pi].id) { .Some(pi) } else { .None }
+                        .None => .None
+                    }
+                    match fast_hit {
+                        .Some(pi) => .Some(pi)
+                        .None => {
+                            let req_sid = try { std.text.from_utf8_slice(sid_slice)?.clone() } catch { _ => "" }
+                            find_session_idx(sessions, req_sid)
+                        }
+                    }
+                }
                 match idx_opt {
                     .Some(idx) => {
-                        let sbytes: [u8] = req_sid
+                        pinned_idx = .Some(idx)
                         serve_session_request(
                             cfd, mut sessions[idx].session, ctx_h, bin, mut overlay, overlay_path,
                             mut sessions[idx].ev_store,
-                            sbytes, body, meta.enc_pref, keep_alive_u, true,
+                            sid_slice, body, meta.enc_pref, keep_alive_u, true,
                             mut id_buf, mut tools_cache, mut tools_len, mut res_cache, mut res_len,
+                            mut tmpl_cache, mut tmpl_len, mut prompt_cache, mut prompt_len,
                         )
                     }
                     .None => {
-                        if !req_sid.is_empty() {
+                        if meta.sid_len > 0u32 {
                             send_empty_http(cfd, 404i32, keep_alive_u)
                         } else {
                             let new_sid = "bd-${std.text.show(seq)}"
@@ -241,11 +293,14 @@ pub fn serve_mcp_http(
                                 mut ev_s,
                                 nsbytes, body, meta.enc_pref, keep_alive_u, false,
                                 mut id_buf, mut tools_cache, mut tools_len, mut res_cache, mut res_len,
+                                mut tmpl_cache, mut tmpl_len, mut prompt_cache, mut prompt_len,
                             )
                             if sessions.len() >= 256u64 {
                                 sessions = remove_session_at(move sessions, 0u64)
                             }
+                            let new_idx = sessions.len()
                             sessions.push(HttpSessionEntry { id: new_sid, session: move sess, ev_store: move ev_s })
+                            pinned_idx = .Some(new_idx)
                         }
                     }
                 }

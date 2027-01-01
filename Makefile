@@ -42,7 +42,7 @@ sleigh: $(SLEIGH_HDRS)
 
 $(OBJ_DIR)/bd_sleigh_isa.o: $(SLEIGH_HDRS)
 
-$(OBJ_DIR)/bd_formats.o $(OBJ_DIR)/bd_study.o $(OBJ_DIR)/bd_cache.o $(OBJ_DIR)/bd_http.o: CFLAGS_C11 := -std=c11 -Os -pipe -march=native -ffunction-sections -fdata-sections -Wall -Wextra -Werror -pthread
+$(OBJ_DIR)/bd_formats.o $(OBJ_DIR)/bd_study.o $(OBJ_DIR)/bd_cache.o: CFLAGS_C11 := -std=c11 -Os -pipe -march=native -ffunction-sections -fdata-sections -Wall -Wextra -Werror -pthread
 
 $(OBJ_DIR)/%.o: native/%.c | $(OBJ_DIR)
 	$(CC_WRAP) $(CFLAGS_C11) -Inative -MMD -MP -c $< -o $@
